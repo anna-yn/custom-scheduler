@@ -2,100 +2,29 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import logging
 import time
-import uuid
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from kubernetes import watch
-from kubernetes.client import CoreV1Api, V1Binding, V1DeleteOptions, V1Eviction, V1Node, V1ObjectMeta, V1ObjectReference, V1Pod
-try:  # Events APIs are optional depending on client version.
-    from kubernetes.client import V1Event, V1EventSource
-except ImportError:  # pragma: no cover - compatible with older client versions.
-    V1Event = None  # type: ignore
-    V1EventSource = None  # type: ignore
+from kubernetes.client import (
+    CoreV1Api,
+    V1Binding,
+    V1DeleteOptions,
+    V1Eviction,
+    V1Node,
+    V1ObjectMeta,
+    V1ObjectReference,
+    V1Pod,
+)
 from kubernetes.client.rest import ApiException
 
 from scheduler.planner import PlanResult, plan_assignments
-from scheduler.planner.models import (
-    PodInfo,
-    build_group_states,
-    pod_group,
-    pod_group_size,
-    pod_priority,
-)
 
 SCHEDULER_NAME = "slurm-sched"
 DEFAULT_WATCH_TIMEOUT_SECONDS = 30
 DEFAULT_RETRY_DELAY_SECONDS = 2
 DEFAULT_RETRY_BACKOFF: Tuple[float, ...] = (1.0, 3.0, 6.0, 12.0, 24.0, 30.0)
-
-
-def create_scheduler_event(
-    core_v1_api: CoreV1Api,
-    pod: V1Pod,
-    reason: str,
-    message: str,
-    event_type: str = "Normal",
-) -> None:
-    """Emit a scheduler-specific Kubernetes event for the given pod."""
-
-    if V1Event is None or V1EventSource is None:
-        return
-    if not hasattr(core_v1_api, "create_namespaced_event"):
-        return
-
-    metadata = getattr(pod, "metadata", None)
-    if metadata is None:
-        return
-
-    namespace = getattr(metadata, "namespace", None)
-    name = getattr(metadata, "name", None)
-    uid = getattr(metadata, "uid", None)
-
-    if not namespace or not name:
-        return
-
-    now = datetime.utcnow()
-    suffix = uuid.uuid4().hex[:8]
-    max_prefix = max(1, 63 - len(suffix) - 1)
-    prefix = name[:max_prefix]
-    event_name = f"{prefix}.{suffix}"
-
-    event = V1Event(
-        api_version="v1",
-        kind="Event",
-        metadata=V1ObjectMeta(name=event_name, namespace=namespace),
-        involved_object=V1ObjectReference(
-            api_version="v1",
-            kind="Pod",
-            name=name,
-            namespace=namespace,
-            uid=uid,
-        ),
-        reason=reason,
-        message=message,
-        type=event_type,
-        source=V1EventSource(component=SCHEDULER_NAME),
-        reporting_component=SCHEDULER_NAME,
-        reporting_instance=SCHEDULER_NAME,
-        action=reason,
-        first_timestamp=now,
-        last_timestamp=now,
-        count=1,
-    )
-
-    try:
-        core_v1_api.create_namespaced_event(namespace=namespace, body=event)
-    except Exception:
-        logging.debug(
-            "Failed to emit scheduler event %s for %s/%s",
-            reason,
-            namespace,
-            name,
-            exc_info=True,
-        )
 
 
 class SlurmScheduler:
@@ -146,7 +75,7 @@ class SlurmScheduler:
                 time.sleep(self.retry_delay)
 
     def _reconcile(self, retry_attempt: int = 0) -> None:
-        """Observe cluster state, apply binding plan, and emit events."""
+        """Observe cluster state and bind pending pods."""
         pods = self._list_scheduler_pods()
         pending = [pod for pod in pods if self._pod_needs_scheduling(pod)]
 
@@ -157,12 +86,6 @@ class SlurmScheduler:
         nodes = self._list_nodes()
         assigned = [pod for pod in pods if getattr(getattr(pod, "spec", None), "node_name", None)]
 
-        assigned_by_node: Dict[str, V1Pod] = {}
-        for existing in assigned:
-            node_name = getattr(getattr(existing, "spec", None), "node_name", None)
-            if node_name:
-                assigned_by_node[node_name] = existing
-
         plan = plan_assignments(
             {
                 "pending_pods": pending,
@@ -171,43 +94,11 @@ class SlurmScheduler:
             }
         )
 
-        scheduled_names: Set[str] = set()
-        scheduled_keys: Set[str] = set()
-        gang_assignments: Dict[str, List[V1Pod]] = {}
-        victim_preemptor: Dict[str, V1Pod] = {}
-
-        for pod, node in plan.bindings:
-            metadata = getattr(pod, "metadata", None)
-            if metadata is not None and getattr(metadata, "name", None):
-                scheduled_names.add(metadata.name)
-            lookup_key = self._event_lookup_key(pod)
-            if lookup_key:
-                scheduled_keys.add(lookup_key)
-
-            node_name = getattr(getattr(node, "metadata", None), "name", None)
-            if node_name:
-                previous = assigned_by_node.get(node_name)
-                if previous:
-                    victim_key = self._event_lookup_key(previous)
-                    if victim_key:
-                        victim_preemptor[victim_key] = pod
-
-            gang_name = pod_group(pod)
-            if gang_name:
-                gang_assignments.setdefault(gang_name, []).append(pod)
-
         for victim in plan.preemptions:
             try:
                 key = self._pod_identity(victim)
                 if key:
                     self._eviction_watchlist.add(key)
-
-                preemptor = None
-                lookup_key = self._event_lookup_key(victim)
-                if lookup_key:
-                    preemptor = victim_preemptor.get(lookup_key)
-
-                self._emit_preemption_event(victim, preemptor)
                 self._evict(victim)
                 logging.info(
                     "Evicting %s/%s for higher-priority workload",
@@ -226,11 +117,7 @@ class SlurmScheduler:
             try:
                 node_name = getattr(getattr(node, "metadata", None), "name", None)
                 if not node_name:
-                    logging.debug(
-                        "Skipping bind for %s/%s due to missing node name",
-                        pod.metadata.namespace,
-                        pod.metadata.name,
-                    )
+                    logging.debug("Skipping bind for %s/%s due to missing node name", pod.metadata.namespace, pod.metadata.name)
                     continue
                 self._bind(pod, node_name)
                 logging.info(
@@ -239,12 +126,6 @@ class SlurmScheduler:
                     pod.metadata.name,
                     node_name,
                 )
-                self._emit_scheduled_event(pod, node_name)
-
-                gang_name = pod_group(pod)
-                if gang_name:
-                    gang_size = pod_group_size(pod) or len(gang_assignments.get(gang_name, []))
-                    self._emit_gang_scheduled_event(pod, gang_name, gang_size)
             except ApiException as exc:
                 logging.warning(
                     "Failed to bind %s/%s to %s: %s",
@@ -254,14 +135,15 @@ class SlurmScheduler:
                     exc,
                 )
 
+        scheduled_names = {
+            getattr(getattr(pod, "metadata", None), "name", None)
+            for pod, _ in plan.bindings
+        }
         unscheduled_pending = [
             pod
             for pod in pending
             if getattr(getattr(pod, "metadata", None), "name", None) not in scheduled_names
         ]
-
-        if unscheduled_pending:
-            self._emit_gang_pending_events(unscheduled_pending, assigned, scheduled_keys)
 
         if self._should_retry(plan, unscheduled_pending, retry_attempt):
             delay = self.retry_backoff[min(retry_attempt, len(self.retry_backoff) - 1)]
@@ -348,88 +230,6 @@ class SlurmScheduler:
                 body=V1DeleteOptions(grace_period_seconds=0),
             )
 
-    def _emit_preemption_event(self, victim: V1Pod, preemptor: Optional[V1Pod]) -> None:
-        old_priority = pod_priority(victim)
-        preemptor_meta = getattr(preemptor, "metadata", None) if preemptor else None
-        preemptor_name = getattr(preemptor_meta, "name", None) or "unknown"
-        preemptor_priority: str | int
-        if preemptor is not None:
-            preemptor_priority = pod_priority(preemptor)
-        else:
-            preemptor_priority = "?"
-
-        message = (
-            f"Preempted by higher priority pod {preemptor_name} "
-            f"(priority {preemptor_priority} > {old_priority})"
-        )
-        create_scheduler_event(self.core_api, victim, "Preempted", message, event_type="Normal")
-
-    def _emit_scheduled_event(self, pod: V1Pod, node_name: str) -> None:
-        metadata = getattr(pod, "metadata", None)
-        pod_name = getattr(metadata, "name", None) or "unknown"
-        priority = pod_priority(pod)
-        message = (
-            f"Successfully assigned {pod_name} to {node_name} by {SCHEDULER_NAME} "
-            f"(priority: {priority})"
-        )
-        create_scheduler_event(self.core_api, pod, "Scheduled", message, event_type="Normal")
-
-    def _emit_gang_scheduled_event(self, pod: V1Pod, gang_name: str, gang_size: int) -> None:
-        message = f"Scheduled as part of gang '{gang_name}' with {gang_size} pods"
-        create_scheduler_event(
-            self.core_api,
-            pod,
-            "GangScheduled",
-            message,
-            event_type="Normal",
-        )
-
-    def _emit_gang_pending_events(
-        self,
-        unscheduled: Sequence[V1Pod],
-        assigned: Sequence[V1Pod],
-        scheduled_keys: Set[str],
-    ) -> None:
-        pending_infos = [PodInfo.from_pod(pod) for pod in unscheduled if pod_group(pod)]
-        if not pending_infos:
-            return
-
-        assigned_infos = [
-            PodInfo.from_pod(pod)
-            for pod in assigned
-            if pod_group(pod) and getattr(getattr(pod, "spec", None), "node_name", None)
-        ]
-
-        group_states = build_group_states(pending_infos, assigned_infos)
-
-        for group_name, state in group_states.items():
-            remaining_pending = [
-                info
-                for info in state.pending
-                if self._event_lookup_key(info.pod) not in scheduled_keys
-            ]
-            if not remaining_pending:
-                continue
-
-            current_size = len(state.running)
-            required_nodes = len(remaining_pending)
-            expected_size = state.expected_size or (current_size + required_nodes)
-            expected_size = max(expected_size, current_size + required_nodes)
-
-            message = (
-                f"Gang '{group_name}' waiting for capacity: {current_size}/{expected_size} pods ready, "
-                f"need {required_nodes} nodes"
-            )
-
-            for info in remaining_pending:
-                create_scheduler_event(
-                    self.core_api,
-                    info.pod,
-                    "GangPending",
-                    message,
-                    event_type="Warning",
-                )
-
     def _should_retry(
         self,
         plan: PlanResult,
@@ -463,17 +263,3 @@ class SlurmScheduler:
         if not namespace or not name:
             return None
         return namespace, name
-
-    @staticmethod
-    def _event_lookup_key(pod: V1Pod) -> Optional[str]:
-        metadata = getattr(pod, "metadata", None)
-        if metadata is None:
-            return None
-        uid = getattr(metadata, "uid", None)
-        if uid:
-            return f"uid:{uid}"
-        namespace = getattr(metadata, "namespace", None)
-        name = getattr(metadata, "name", None)
-        if namespace and name:
-            return f"ns:{namespace}/{name}"
-        return None

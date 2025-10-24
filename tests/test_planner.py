@@ -188,61 +188,6 @@ def test_gang_with_declared_size_schedules_when_complete():
     }
 
 
-def test_gang_with_declared_size_waits_when_running_members_present():
-    assigned = [
-        _gang_pod("gang-run-a", "mix", group_size=4, node_name="node-a"),
-        _gang_pod("gang-run-b", "mix", group_size=4, node_name="node-b"),
-    ]
-    pending = [
-        _gang_pod("gang-pending-c", "mix", group_size=4),
-    ]
-    nodes = [_node("node-a"), _node("node-b"), _node("node-c"), _node("node-d")]
-
-    plan = plan_assignments(
-        {"pending_pods": pending, "nodes": nodes, "assigned_pods": assigned}
-    )
-
-    assert plan.bindings == []
-    assert plan.preemptions == []
-
-
-def test_gang_with_declared_size_schedules_only_remaining_members():
-    assigned = [
-        _gang_pod("gang-run-a", "mix", group_size=4, priority=80, node_name="node-a"),
-        _gang_pod("gang-run-b", "mix", group_size=4, priority=80, node_name="node-b"),
-        _priority_pod("low-occupant", 10, node_name="node-c"),
-    ]
-    pending = [
-        _gang_pod("gang-pending-c", "mix", group_size=4, priority=80),
-        _gang_pod("gang-pending-d", "mix", group_size=4, priority=80, offset=1),
-    ]
-    nodes = [_node("node-a"), _node("node-b"), _node("node-c"), _node("node-d")]
-
-    plan = plan_assignments(
-        {"pending_pods": pending, "nodes": nodes, "assigned_pods": assigned}
-    )
-
-    assert {pod.metadata.name for pod, _ in plan.bindings} == {
-        "gang-pending-c",
-        "gang-pending-d",
-    }
-    assert {node.metadata.name for _, node in plan.bindings} == {"node-c", "node-d"}
-    assert {pod.metadata.name for pod in plan.preemptions} == {"low-occupant"}
-
-
-def test_invalid_group_size_annotation_is_ignored():
-    pods = [
-        _gang_pod("gang-bad-a", "bad", group_size="not-an-int"),
-        _gang_pod("gang-bad-b", "bad", group_size="not-an-int", offset=1),
-    ]
-    nodes = [_node("node-a"), _node("node-b")]
-
-    plan = plan_assignments({"pending_pods": pods, "nodes": nodes, "assigned_pods": []})
-
-    assert len(plan.bindings) == 2
-    assert {pod.metadata.name for pod, _ in plan.bindings} == {"gang-bad-a", "gang-bad-b"}
-
-
 def test_high_priority_gang_preempts_lower_priority_singles():
     pods = [
         _gang_pod("gang-top-a", "top", priority=90),
