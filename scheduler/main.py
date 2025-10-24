@@ -1,0 +1,160 @@
+"""Entry point for the slurm-sched scheduler."""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Iterable, List, Set
+
+from kubernetes import client, config, watch
+from kubernetes.client import CoreV1Api, V1Binding, V1ObjectMeta, V1ObjectReference, V1Pod
+from kubernetes.client.rest import ApiException
+
+from scheduler.planner import plan_assignments
+
+SCHEDULER_NAME = "slurm-sched"
+WATCH_TIMEOUT_SECONDS = 30
+RETRY_DELAY_SECONDS = 2
+
+
+def main() -> None:
+    """Run the scheduler event loop."""
+    _configure_logging()
+    core_api = _build_core_v1_api()
+    watcher = watch.Watch()
+    logging.info("slurm-sched started")
+
+    _reconcile(core_api)
+
+    while True:
+        try:
+            stream = watcher.stream(
+                core_api.list_pod_for_all_namespaces,
+                field_selector=f"spec.schedulerName={SCHEDULER_NAME}",
+                timeout_seconds=WATCH_TIMEOUT_SECONDS,
+            )
+            for event in stream:
+                pod: V1Pod = event["object"]  # type: ignore[assignment]
+                if not _pod_needs_scheduling(pod):
+                    continue
+                logging.debug(
+                    "Reconciling after %s event for %s/%s",
+                    event.get("type"),
+                    pod.metadata.namespace,
+                    pod.metadata.name,
+                )
+                _reconcile(core_api)
+        except ApiException as exc:
+            logging.warning("API error while watching pods: %s", exc)
+            time.sleep(RETRY_DELAY_SECONDS)
+        except KeyboardInterrupt:
+            logging.info("slurm-sched shutting down")
+            break
+        except Exception:  # pragma: no cover - safety net for unexpected errors.
+            logging.exception("Unexpected error in watch loop")
+            time.sleep(RETRY_DELAY_SECONDS)
+
+
+def _reconcile(core_api: CoreV1Api) -> None:
+    """Observe cluster state and bind pending pods."""
+    pods = _list_scheduler_pods(core_api)
+    pending = [pod for pod in pods if _pod_needs_scheduling(pod)]
+
+    if not pending:
+        logging.debug("No pending pods detected during reconcile")
+        return
+
+    nodes = _list_nodes(core_api)
+    occupied = _occupied_nodes(pods)
+
+    decisions = plan_assignments(
+        {
+            "pending_pods": pending,
+            "nodes": nodes,
+            "occupied_nodes": occupied,
+        }
+    )
+
+    for pod, node in decisions:
+        try:
+            _bind(core_api, pod, node.metadata.name)
+            logging.info(
+                "Bound %s/%s to node %s",
+                pod.metadata.namespace,
+                pod.metadata.name,
+                node.metadata.name,
+            )
+        except ApiException as exc:
+            logging.warning(
+                "Failed to bind %s/%s to %s: %s",
+                pod.metadata.namespace,
+                pod.metadata.name,
+                node.metadata.name,
+                exc,
+            )
+
+
+def _configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [slurm-sched] %(message)s",
+    )
+
+
+def _build_core_v1_api() -> CoreV1Api:
+    """Load configuration and construct a CoreV1 API client."""
+    try:
+        config.load_incluster_config()
+        logging.info("Loaded in-cluster Kubernetes configuration")
+    except config.ConfigException:
+        config.load_kube_config()
+        logging.info("Loaded kubeconfig for Kubernetes configuration")
+    return client.CoreV1Api()
+
+
+def _list_scheduler_pods(core_api: CoreV1Api) -> List[V1Pod]:
+    response = core_api.list_pod_for_all_namespaces(
+        field_selector=f"spec.schedulerName={SCHEDULER_NAME}"
+    )
+    return response.items or []
+
+
+def _list_nodes(core_api: CoreV1Api):
+    response = core_api.list_node()
+    return response.items or []
+
+
+def _occupied_nodes(pods: Iterable[V1Pod]) -> Set[str]:
+    occupied: Set[str] = set()
+    for pod in pods:
+        node_name = getattr(getattr(pod, "spec", None), "node_name", None)
+        if node_name:
+            occupied.add(node_name)
+    return occupied
+
+
+def _pod_needs_scheduling(pod: V1Pod) -> bool:
+    spec = getattr(pod, "spec", None)
+    if spec is None:
+        return False
+    if getattr(spec, "scheduler_name", None) not in (SCHEDULER_NAME,):
+        return False
+    if getattr(spec, "node_name", None):
+        return False
+    return True
+
+
+def _bind(core_api: CoreV1Api, pod: V1Pod, node_name: str) -> None:
+    binding = V1Binding(
+        metadata=V1ObjectMeta(name=pod.metadata.name, namespace=pod.metadata.namespace),
+        target=V1ObjectReference(api_version="v1", kind="Node", name=node_name),
+    )
+    core_api.create_namespaced_binding(
+        namespace=pod.metadata.namespace,
+        body=binding,
+        _preload_content=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

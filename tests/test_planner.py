@@ -1,0 +1,62 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+
+from scheduler.planner import plan_assignments
+
+
+def _pod(name: str, offset: int = 0):
+    creation = datetime.now(tz=timezone.utc) + timedelta(seconds=offset)
+    metadata = SimpleNamespace(name=name, namespace="default", creation_timestamp=creation)
+    spec = SimpleNamespace(node_name=None, scheduler_name="slurm-sched")
+    return SimpleNamespace(metadata=metadata, spec=spec)
+
+
+def _node(name: str, ready: bool = True, unschedulable: bool = False):
+    condition = SimpleNamespace(type="Ready", status="True" if ready else "False")
+    status = SimpleNamespace(conditions=[condition])
+    spec = SimpleNamespace(unschedulable=unschedulable)
+    metadata = SimpleNamespace(name=name)
+    return SimpleNamespace(metadata=metadata, status=status, spec=spec)
+
+
+def test_assigns_first_ready_node():
+    pod = _pod("pod-a")
+    nodes = [_node("node-a"), _node("node-b")]
+
+    decisions = plan_assignments(
+        {"pending_pods": [pod], "nodes": nodes, "occupied_nodes": []}
+    )
+
+    assert decisions and decisions[0][1].metadata.name == "node-a"
+
+
+def test_respects_one_pod_per_node():
+    pods = [_pod("pod-a"), _pod("pod-b", offset=1)]
+    nodes = [_node("node-a"), _node("node-b")]
+
+    decisions = plan_assignments(
+        {"pending_pods": pods, "nodes": nodes, "occupied_nodes": {"node-a"}}
+    )
+
+    assert len(decisions) == 1
+    assert decisions[0][0].metadata.name == "pod-a"
+    assert decisions[0][1].metadata.name == "node-b"
+
+
+def test_skips_unschedulable_or_not_ready_nodes():
+    pod = _pod("pod-a")
+    nodes = [
+        _node("node-unsched", unschedulable=True),
+        _node("node-not-ready", ready=False),
+        _node("node-ready"),
+    ]
+
+    decisions = plan_assignments(
+        {"pending_pods": [pod], "nodes": nodes, "occupied_nodes": []}
+    )
+
+    assert decisions and decisions[0][1].metadata.name == "node-ready"

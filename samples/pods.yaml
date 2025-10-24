@@ -1,0 +1,115 @@
+# apiVersion: v1
+# kind: Pod
+# metadata:
+#   name: slurm-sample-high
+#   namespace: default
+#   annotations:
+#     sched.example.com/priority: "100"
+# spec:
+#   schedulerName: slurm-sched
+#   restartPolicy: Never
+#   containers:
+#   - name: job
+#     image: busybox:1.36
+#     command: ["sh", "-c", "sleep 3600"]
+# ---
+# apiVersion: v1
+# kind: Pod
+# metadata:
+#   name: slurm-sample-low
+#   namespace: default
+#   annotations:
+#     sched.example.com/priority: "10"
+# spec:
+#   schedulerName: slurm-sched
+#   restartPolicy: Never
+#   containers:
+#   - name: job
+#     image: busybox:1.36
+#     command: ["sh", "-c", "sleep 3600"]
+# ---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: slurm-sample-gang-a
+  namespace: default
+  annotations:
+    sched.example.com/pod-group: gang-demo
+    sched.example.com/priority: "50"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: slurm-sample-gang-b
+  namespace: default
+  annotations:
+    sched.example.com/pod-group: gang-demo
+    sched.example.com/priority: "50"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: slurm-sample-gang-hold-a
+  namespace: default
+  labels:
+    sched.example.com/pod-group: gang-hold
+  annotations:
+    sched.example.com/pod-group: gang-hold
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  affinity:
+    podAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchExpressions:
+          - key: sched.example.com/pod-group
+            operator: In
+            values:
+            - gang-hold
+        topologyKey: kubernetes.io/hostname
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: slurm-sample-gang-hold-b
+  namespace: default
+  labels:
+    sched.example.com/pod-group: gang-hold
+  annotations:
+    sched.example.com/pod-group: gang-hold
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  affinity:
+    podAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchExpressions:
+          - key: sched.example.com/pod-group
+            operator: In
+            values:
+            - gang-hold
+        topologyKey: kubernetes.io/hostname
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
