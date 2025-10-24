@@ -116,6 +116,10 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> PlanResult:
     node_infos.sort(key=lambda info: info.name)
 
     pending_by_group = _group_pending_infos(pending_infos)
+    assigned_by_group: Dict[str, List[PodInfo]] = defaultdict(list)
+    for info in assigned_infos:
+        if info.group:
+            assigned_by_group[info.group].append(info)
     processed_groups: set[str] = set()
     assignments: List[Assignment] = []
     preemptions: Dict[str, PodInfo] = {}
@@ -131,7 +135,13 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> PlanResult:
             if needed == 0:
                 processed_groups.add(info.group)
                 continue
-            group_priority = max(member.priority for member in group_infos)
+            group_priority_candidates = list(group_infos)
+            if info.group and info.group in assigned_by_group:
+                group_priority_candidates.extend(assigned_by_group[info.group])
+            if not group_priority_candidates:
+                processed_groups.add(info.group)
+                continue
+            group_priority = max(member.priority for member in group_priority_candidates)
             candidate_nodes = _allocate_nodes(
                 node_infos, request_count=needed, request_priority=group_priority, preemptions=preemptions
             )

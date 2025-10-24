@@ -247,3 +247,44 @@ def test_gang_preempts_multiple_lower_priority_pods():
     assert {pod.metadata.name for pod in plan.preemptions} == {"running-a", "running-b"}
     binding_nodes = {node.metadata.name for _, node in plan.bindings}
     assert binding_nodes == {"node-a", "node-b"}
+
+
+def test_pending_gang_member_inherits_group_priority_from_running_peers():
+    nodes = [_node("node-a"), _node("node-b"), _node("node-c")]
+    assigned = [
+        _pod(
+            "gang-high-a",
+            annotations={
+                "sched.example.com/pod-group": "gang-high",
+                "sched.example.com/priority": "100",
+            },
+            node_name="node-a",
+        ),
+        _pod(
+            "running-low-b",
+            annotations={"sched.example.com/priority": "10"},
+            node_name="node-b",
+        ),
+        _pod(
+            "running-low-c",
+            annotations={"sched.example.com/priority": "10"},
+            node_name="node-c",
+        ),
+    ]
+    pending = [
+        _pod(
+            "gang-high-b",
+            annotations={
+                "sched.example.com/pod-group": "gang-high",
+                "sched.example.com/priority": "5",
+            },
+        )
+    ]
+
+    plan = plan_assignments(
+        {"pending_pods": pending, "nodes": nodes, "assigned_pods": assigned}
+    )
+
+    assert {pod.metadata.name for pod in plan.preemptions} == {"running-low-b"}
+    assert plan.bindings and plan.bindings[0][0].metadata.name == "gang-high-b"
+    assert plan.bindings[0][1].metadata.name == "node-b"
