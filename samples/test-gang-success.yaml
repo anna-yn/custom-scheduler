@@ -6,6 +6,7 @@ metadata:
   name: gang-success-a
   annotations:
     sched.example.com/pod-group: success-gang
+    sched.example.com/pod-group-size: "2"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched
@@ -22,6 +23,7 @@ metadata:
   name: gang-success-b
   annotations:
     sched.example.com/pod-group: success-gang
+    sched.example.com/pod-group-size: "2"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched

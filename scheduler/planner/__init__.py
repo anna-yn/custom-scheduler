@@ -97,14 +97,27 @@ def _schedule_gang(
         return []
 
     group_infos = sorted(state.pending, key=podinfo_sort_key)
-    needed = len(group_infos)
-    if needed == 0:
+    if not group_infos:
         return []
 
     group_candidates: List[PodInfo] = list(state.pending)
     group_candidates.extend(state.running)
     if not group_candidates:
         return []
+
+    expected_size = state.expected_size
+    total_members = len(state.pending) + len(state.running)
+    if expected_size is not None:
+        if total_members < expected_size:
+            return []
+        remaining = expected_size - len(state.running)
+    else:
+        remaining = len(group_infos)
+
+    needed = min(len(group_infos), remaining)
+    if needed <= 0:
+        return []
+    target_infos = group_infos[:needed]
 
     group_priority = max(member.priority for member in group_candidates)
     candidate_nodes = allocate_nodes(
@@ -116,7 +129,7 @@ def _schedule_gang(
     if len(candidate_nodes) < needed:
         return []
 
-    return [(info.pod, node.node) for info, node in zip(group_infos, candidate_nodes)]
+    return [(info.pod, node.node) for info, node in zip(target_infos, candidate_nodes)]
 
 
 def _schedule_single(

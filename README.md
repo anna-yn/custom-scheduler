@@ -22,7 +22,7 @@ The script creates a local virtualenv, installs the Kubernetes Python client, ap
 
 - explicit `spec.schedulerName: slurm-sched`
 - priority annotations at `sched.example.com/priority` (higher wins, missing/invalid treated as 0)
-- a two-pod gang via `sched.example.com/pod-group`
+- a two-pod gang via `sched.example.com/pod-group` and `sched.example.com/pod-group-size`
 - a holding gang that never schedules because it requires two simultaneous free nodes
 
 Apply them with `kubectl apply -f samples/pods.yaml` and watch the scheduler logs as pods bind to nodes.
@@ -33,9 +33,18 @@ Additional manifests under `samples/` help exercise specific behaviours:
 
 - `test-priority-basic.yaml` – 4 pods targeting a 3-node cluster; the lowest priority remains pending.
 - `test-preemption.yaml` / `test-preemption-attacker.yaml` – saturate the cluster with low-priority pods, then introduce a higher-priority preemptor.
-- `test-gang-success.yaml` and `test-gang-failure.yaml` – gang of two (succeeds) versus gang of four (fails) on a 3-node cluster.
+- `test-gang-success.yaml` and `test-gang-failure.yaml` – gang of two (succeeds) versus gang of four (fails) on a 3-node cluster. Both use `sched.example.com/pod-group-size` so the scheduler waits until it has seen the entire gang before binding any member.
 - `test-gang-preemption.yaml` / `test-gang-preemption-attacker.yaml` – a high-priority gang arriving to evict low-priority singles.
 - `test-mixed-priority.yaml` – mixture of singles and a medium-priority gang competing for three nodes.
+
+### Gang scheduling annotations
+
+The scheduler relies on two annotations to coordinate gang workloads:
+
+- `sched.example.com/pod-group` groups pods into the same gang.
+- `sched.example.com/pod-group-size` declares how many pods belong to the gang so the scheduler waits until it has observed them all before binding or preempting.
+
+This lightweight annotation approach keeps the project dependency-free and avoids introducing a CRD such as the full scheduler-plugins `PodGroup`. It is easy to migrate to richer primitives later if needed.
 
 ## Testing
 
@@ -50,7 +59,7 @@ pytest
 ## Design notes
 
 - `scheduler/main.py` handles client setup, watches pods with `spec.schedulerName: slurm-sched`, and binds decisions returned from the planner. Each reconcile pass uses a bounded backoff (1s → 30s) to retry scheduling whenever we evict victims or leave pods pending, giving 30s grace-period terminations time to clear without hammering the API. Evicted pods land on a watchlist so their subsequent `DELETED` events trigger an immediate reconcile instead of polling the entire cluster.
-- `scheduler/planner.py` is pure logic: it ranks pods by `sched.example.com/priority` (descending, defaults to 0), breaks ties with creation time, and enforces one-pod-per-node. Pods sharing a `sched.example.com/pod-group` only bind when enough nodes are free for the entire gang, and higher-priority work can preempt lower-priority slurm-sched pods. Pending gang members borrow the highest priority from any already-running peer in the same group so that a partially scheduled gang can still evict the victims that enabled it.
+- `scheduler/planner.py` is pure logic: it ranks pods by `sched.example.com/priority` (descending, defaults to 0), breaks ties with creation time, and enforces one-pod-per-node. Pods sharing a `sched.example.com/pod-group` only bind when enough nodes are free for the entire gang. If they declare `sched.example.com/pod-group-size`, the scheduler waits until it has observed the full gang before binding or preempting. Pending gang members borrow the highest priority from any already-running peer in the same group so that a partially scheduled gang can still evict the victims that enabled it. We intentionally rely on annotations instead of a PodGroup CRD to keep the scheduler simple to install and reason about.
 - `rbac.yaml` ships a service account plus namespaced RBAC for pod operations and a cluster role for node listings. Adjust namespaces as needed for your cluster.
 - Preemption logic only ever targets pods originally bound by `slurm-sched`, never workloads owned by other schedulers. Evictions are attempted via the Kubernetes eviction API, with a delete fallback if necessary.
 

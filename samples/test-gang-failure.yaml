@@ -6,6 +6,7 @@ metadata:
   name: gang-fail-a
   annotations:
     sched.example.com/pod-group: fail-gang
+    sched.example.com/pod-group-size: "4"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched
@@ -22,6 +23,7 @@ metadata:
   name: gang-fail-b
   annotations:
     sched.example.com/pod-group: fail-gang
+    sched.example.com/pod-group-size: "4"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched
@@ -38,6 +40,7 @@ metadata:
   name: gang-fail-c
   annotations:
     sched.example.com/pod-group: fail-gang
+    sched.example.com/pod-group-size: "4"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched
@@ -54,6 +57,7 @@ metadata:
   name: gang-fail-d
   annotations:
     sched.example.com/pod-group: fail-gang
+    sched.example.com/pod-group-size: "4"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched

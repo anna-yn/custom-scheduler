@@ -22,6 +22,7 @@ metadata:
   name: gang-med-a
   annotations:
     sched.example.com/pod-group: med-gang
+    sched.example.com/pod-group-size: "2"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched
@@ -38,6 +39,7 @@ metadata:
   name: gang-med-b
   annotations:
     sched.example.com/pod-group: med-gang
+    sched.example.com/pod-group-size: "2"
     sched.example.com/priority: "50"
 spec:
   schedulerName: slurm-sched

@@ -22,6 +22,7 @@ class PodInfo:
     priority: int
     creation_sort_key: float
     group: Optional[str]
+    group_size: Optional[int]
 
     @classmethod
     def from_pod(cls, pod: V1Pod) -> PodInfo:
@@ -31,6 +32,7 @@ class PodInfo:
         creation_value = creation_sort_value(pod)
         priority = pod_priority(pod)
         group = pod_group(pod)
+        group_size = pod_group_size(pod)
         return cls(
             pod=pod,
             name=name,
@@ -38,6 +40,7 @@ class PodInfo:
             priority=priority,
             creation_sort_key=creation_value,
             group=group,
+            group_size=group_size,
         )
 
 
@@ -70,6 +73,7 @@ class GroupState:
     pending: List[PodInfo] = field(default_factory=list)
     running: List[PodInfo] = field(default_factory=list)
     scheduled: bool = False
+    expected_size: Optional[int] = None
 
 
 def build_group_states(
@@ -81,13 +85,24 @@ def build_group_states(
         if info.group:
             state = states.setdefault(info.group, GroupState(name=info.group))
             state.pending.append(info)
+            _update_expected_size(state, info.group_size)
 
     for info in assigned_infos:
         if info.group:
             state = states.setdefault(info.group, GroupState(name=info.group))
             state.running.append(info)
+            _update_expected_size(state, info.group_size)
 
     return states
+
+
+def _update_expected_size(state: GroupState, size: Optional[int]) -> None:
+    if size is None:
+        return
+    if size <= 0:
+        return
+    if state.expected_size is None or size > state.expected_size:
+        state.expected_size = size
 
 
 def node_info_from_node(node: V1Node, occupant: Optional[PodInfo]) -> Optional[NodeInfo]:
@@ -129,6 +144,21 @@ def pod_group(pod: V1Pod) -> Optional[str]:
     if group_name:
         return str(group_name)
     return None
+
+
+def pod_group_size(pod: V1Pod) -> Optional[int]:
+    metadata = getattr(pod, "metadata", None)
+    if metadata is None:
+        return None
+    annotations = getattr(metadata, "annotations", {}) or {}
+    raw = annotations.get("sched.example.com/pod-group-size")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 def pod_priority(pod: V1Pod) -> int:

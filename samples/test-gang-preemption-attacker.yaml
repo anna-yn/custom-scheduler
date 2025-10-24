@@ -6,6 +6,7 @@ metadata:
   name: gang-preemptor-a
   annotations:
     sched.example.com/pod-group: preempt-gang
+    sched.example.com/pod-group-size: "2"
     sched.example.com/priority: "100"
 spec:
   schedulerName: slurm-sched
@@ -22,6 +23,7 @@ metadata:
   name: gang-preemptor-b
   annotations:
     sched.example.com/pod-group: preempt-gang
+    sched.example.com/pod-group-size: "2"
     sched.example.com/priority: "5"
 spec:
   schedulerName: slurm-sched
