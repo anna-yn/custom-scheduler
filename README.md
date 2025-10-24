@@ -23,8 +23,19 @@ The script creates a local virtualenv, installs the Kubernetes Python client, ap
 - explicit `spec.schedulerName: slurm-sched`
 - priority annotations at `sched.example.com/priority` (higher wins, missing/invalid treated as 0)
 - a two-pod gang via `sched.example.com/pod-group`
+- a holding gang that never schedules because it requires two simultaneous free nodes
 
 Apply them with `kubectl apply -f samples/pods.yaml` and watch the scheduler logs as pods bind to nodes.
+
+### Extra scenarios
+
+Additional manifests under `samples/` help exercise specific behaviours:
+
+- `test-priority-basic.yaml` – 4 pods targeting a 3-node cluster; the lowest priority remains pending.
+- `test-preemption.yaml` / `test-preemption-attacker.yaml` – saturate the cluster with low-priority pods, then introduce a higher-priority preemptor.
+- `test-gang-success.yaml` and `test-gang-failure.yaml` – gang of two (succeeds) versus gang of four (fails) on a 3-node cluster.
+- `test-gang-preemption.yaml` / `test-gang-preemption-attacker.yaml` – a high-priority gang arriving to evict low-priority singles.
+- `test-mixed-priority.yaml` – mixture of singles and a medium-priority gang competing for three nodes.
 
 ## Testing
 
@@ -39,7 +50,8 @@ pytest
 ## Design notes
 
 - `scheduler/main.py` handles client setup, watches pods with `spec.schedulerName: slurm-sched`, and binds decisions returned from the planner.
-- `scheduler/planner.py` is pure logic: it ranks pods by `sched.example.com/priority` (descending, defaults to 0), breaks ties with creation time, and enforces one-pod-per-node. Pods sharing a `sched.example.com/pod-group` only bind when enough nodes are free for the entire gang.
+- `scheduler/planner.py` is pure logic: it ranks pods by `sched.example.com/priority` (descending, defaults to 0), breaks ties with creation time, and enforces one-pod-per-node. Pods sharing a `sched.example.com/pod-group` only bind when enough nodes are free for the entire gang, and higher-priority work can preempt lower-priority slurm-sched pods.
 - `rbac.yaml` ships a service account plus namespaced RBAC for pod operations and a cluster role for node listings. Adjust namespaces as needed for your cluster.
+- Preemption logic only ever targets pods originally bound by `slurm-sched`, never workloads owned by other schedulers. Evictions are attempted via the Kubernetes eviction API, with a delete fallback if necessary.
 
-Future iterations can layer in slurm-aware preemption and richer gang semantics while keeping the same entry points. The entire repository is kept well under the 5,000 line limit to stay take-home friendly.
+Future iterations can layer in leader election, richer preemption heuristics (e.g., cost-based victim selection), or performance optimisations for large clusters while keeping the same entry points. The entire repository is kept well under the 5,000 line limit to stay take-home friendly.

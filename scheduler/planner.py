@@ -45,8 +45,26 @@ class PodInfo:
         )
 
 
-def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
-    """Return pod-to-node assignments for pending work.
+@dataclass
+class NodeInfo:
+    """Mutable view of a node's occupancy state."""
+
+    node: V1Node
+    name: str
+    occupant: Optional[PodInfo]
+    reserved: bool = False
+
+
+@dataclass
+class PlanResult:
+    """Planner output containing preemptions and bindings."""
+
+    bindings: List[Assignment]
+    preemptions: List[V1Pod]
+
+
+def plan_assignments(cluster_state: Dict[str, Any]) -> PlanResult:
+    """Return pod-to-node assignments and any preemptions for pending work.
 
     The planner mimics the default scheduler with extra behaviour:
     higher-priority pods win first, one slurm-sched pod per node, and pods
@@ -61,29 +79,46 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
               scheduled by slurm-sched (enforces one-pod-per-node constraint).
 
     Returns:
-        List of (pod, node) tuples representing desired bindings.
+        PlanResult with lists of bindings and preemptions.
     """
 
     pending_pods: Sequence[V1Pod] = tuple(cluster_state.get("pending_pods", ()))
     nodes: Sequence[V1Node] = tuple(cluster_state.get("nodes", ()))
-    occupied_nodes = {name for name in cluster_state.get("occupied_nodes", ())}
+    assigned_pods: Sequence[V1Pod] = tuple(cluster_state.get("assigned_pods", ()))
 
     if not pending_pods or not nodes:
-        return []
+        return PlanResult(bindings=[], preemptions=[])
 
     pending_infos = [PodInfo.from_pod(pod) for pod in pending_pods]
-    available_nodes = sorted(
-        [
-            node
-            for node in nodes
-            if _node_is_schedulable(node) and node.metadata.name not in occupied_nodes
-        ],
-        key=_node_sort_key,
-    )
+    assigned_infos = [
+        PodInfo.from_pod(pod)
+        for pod in assigned_pods
+        if getattr(getattr(pod, "spec", None), "node_name", None)
+    ]
+
+    occupant_lookup: Dict[str, PodInfo] = {}
+    for info in assigned_infos:
+        node_name = getattr(getattr(info.pod, "spec", None), "node_name", None)
+        if node_name:
+            occupant_lookup[node_name] = info
+
+    node_infos = [
+        NodeInfo(
+            node=node,
+            name=getattr(getattr(node, "metadata", None), "name", "") or "",
+            occupant=occupant_lookup.get(
+                getattr(getattr(node, "metadata", None), "name", None)
+            ),
+        )
+        for node in nodes
+        if getattr(getattr(node, "metadata", None), "name", None) and _node_is_schedulable(node)
+    ]
+    node_infos.sort(key=lambda info: info.name)
 
     pending_by_group = _group_pending_infos(pending_infos)
     processed_groups: set[str] = set()
     assignments: List[Assignment] = []
+    preemptions: Dict[str, PodInfo] = {}
 
     for info in sorted(pending_infos, key=_podinfo_sort_key):
         if info.group:
@@ -96,24 +131,26 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
             if needed == 0:
                 processed_groups.add(info.group)
                 continue
-            candidate_nodes = _collect_available_nodes(
-                available_nodes, occupied_nodes, needed
+            group_priority = max(member.priority for member in group_infos)
+            candidate_nodes = _allocate_nodes(
+                node_infos, request_count=needed, request_priority=group_priority, preemptions=preemptions
             )
             if len(candidate_nodes) < needed:
                 processed_groups.add(info.group)
                 continue
             for group_info, node in zip(group_infos, candidate_nodes):
-                assignments.append((group_info.pod, node))
-                occupied_nodes.add(node.metadata.name)
+                assignments.append((group_info.pod, node.node))
             processed_groups.add(info.group)
         else:
-            next_node = _next_available_node(available_nodes, occupied_nodes)
-            if not next_node:
+            nodes_for_pod = _allocate_nodes(
+                node_infos, request_count=1, request_priority=info.priority, preemptions=preemptions
+            )
+            if len(nodes_for_pod) != 1:
                 break
-            assignments.append((info.pod, next_node))
-            occupied_nodes.add(next_node.metadata.name)
+            assignments.append((info.pod, nodes_for_pod[0].node))
 
-    return assignments
+    preemption_list = [pod_info.pod for pod_info in preemptions.values()]
+    return PlanResult(bindings=assignments, preemptions=preemption_list)
 
 
 def _podinfo_sort_key(info: PodInfo) -> Tuple:
@@ -139,33 +176,40 @@ def _creation_sort_value(pod: V1Pod) -> float:
         return 0.0
 
 
-def _next_available_node(
-    nodes: Sequence[V1Node], occupied_nodes: Iterable[str]
-) -> Optional[V1Node]:
-    """Return the first node not seen in occupied_nodes."""
-    occupied = set(occupied_nodes)
-    for node in nodes:
-        node_name = getattr(getattr(node, "metadata", None), "name", None)
-        if node_name and node_name not in occupied and _node_is_schedulable(node):
-            return node
-    return None
+def _allocate_nodes(
+    nodes: Sequence[NodeInfo],
+    request_count: int,
+    request_priority: int,
+    preemptions: Dict[str, PodInfo],
+) -> List[NodeInfo]:
+    """Return node slots that can host the request, scheduling preemptions as needed."""
+    selected: List[NodeInfo] = []
+    new_preemptions: List[Tuple[NodeInfo, PodInfo]] = []
 
-
-def _collect_available_nodes(
-    nodes: Sequence[V1Node],
-    occupied_nodes: Iterable[str],
-    count: int,
-) -> List[V1Node]:
-    """Return up to `count` schedulable nodes that are not yet occupied."""
-    occupied = set(occupied_nodes)
-    selected: List[V1Node] = []
-    for node in nodes:
-        if len(selected) >= count:
+    for node_info in nodes:
+        if node_info.reserved:
+            continue
+        occupant = node_info.occupant
+        if occupant is None or _pod_key(occupant) in preemptions:
+            selected.append(node_info)
+        elif occupant.priority < request_priority:
+            selected.append(node_info)
+            new_preemptions.append((node_info, occupant))
+        if len(selected) >= request_count:
             break
-        node_name = getattr(getattr(node, "metadata", None), "name", None)
-        if node_name and node_name not in occupied and _node_is_schedulable(node):
-            selected.append(node)
-            occupied.add(node_name)
+
+    if len(selected) < request_count:
+        return []
+
+    for node_info, victim in new_preemptions:
+        victim_key = _pod_key(victim)
+        if victim_key not in preemptions:
+            preemptions[victim_key] = victim
+        node_info.occupant = None
+
+    for node_info in selected:
+        node_info.reserved = True
+
     return selected
 
 
@@ -200,6 +244,10 @@ def _pod_priority(pod: V1Pod) -> int:
         return int(raw)
     except (TypeError, ValueError):
         return 0
+
+
+def _pod_key(info: PodInfo) -> str:
+    return f"{info.namespace}/{info.name}"
 
 
 def _node_sort_key(node: V1Node) -> Tuple[str]:

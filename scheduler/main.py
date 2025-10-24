@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Iterable, List, Set
+from typing import List
 
 from kubernetes import client, config, watch
-from kubernetes.client import CoreV1Api, V1Binding, V1ObjectMeta, V1ObjectReference, V1Pod
+from kubernetes.client import (
+    CoreV1Api,
+    V1Binding,
+    V1DeleteOptions,
+    V1Eviction,
+    V1ObjectMeta,
+    V1ObjectReference,
+    V1Pod,
+)
 from kubernetes.client.rest import ApiException
 
 from scheduler.planner import plan_assignments
@@ -65,17 +73,37 @@ def _reconcile(core_api: CoreV1Api) -> None:
         return
 
     nodes = _list_nodes(core_api)
-    occupied = _occupied_nodes(pods)
+    assigned = [
+        pod
+        for pod in pods
+        if getattr(getattr(pod, "spec", None), "node_name", None)
+    ]
 
-    decisions = plan_assignments(
+    plan = plan_assignments(
         {
             "pending_pods": pending,
             "nodes": nodes,
-            "occupied_nodes": occupied,
+            "assigned_pods": assigned,
         }
     )
 
-    for pod, node in decisions:
+    for victim in plan.preemptions:
+        try:
+            _evict(core_api, victim)
+            logging.info(
+                "Evicting %s/%s for higher-priority workload",
+                victim.metadata.namespace,
+                victim.metadata.name,
+            )
+        except ApiException as exc:
+            logging.warning(
+                "Failed to evict %s/%s: %s",
+                victim.metadata.namespace,
+                victim.metadata.name,
+                exc,
+            )
+
+    for pod, node in plan.bindings:
         try:
             _bind(core_api, pod, node.metadata.name)
             logging.info(
@@ -124,15 +152,6 @@ def _list_nodes(core_api: CoreV1Api):
     return response.items or []
 
 
-def _occupied_nodes(pods: Iterable[V1Pod]) -> Set[str]:
-    occupied: Set[str] = set()
-    for pod in pods:
-        node_name = getattr(getattr(pod, "spec", None), "node_name", None)
-        if node_name:
-            occupied.add(node_name)
-    return occupied
-
-
 def _pod_needs_scheduling(pod: V1Pod) -> bool:
     spec = getattr(pod, "spec", None)
     if spec is None:
@@ -154,6 +173,35 @@ def _bind(core_api: CoreV1Api, pod: V1Pod, node_name: str) -> None:
         body=binding,
         _preload_content=False,
     )
+
+
+def _evict(core_api: CoreV1Api, pod: V1Pod) -> None:
+    eviction = V1Eviction(
+        metadata=V1ObjectMeta(name=pod.metadata.name, namespace=pod.metadata.namespace),
+        delete_options=V1DeleteOptions(),
+    )
+    try:
+        core_api.create_namespaced_pod_eviction(
+            name=pod.metadata.name,
+            namespace=pod.metadata.namespace,
+            body=eviction,
+        )
+    except ApiException as exc:
+        if exc.status == 404:
+            logging.info(
+                "Pod %s/%s disappeared before eviction",
+                pod.metadata.namespace,
+                pod.metadata.name,
+            )
+            return
+        logging.debug(
+            "Eviction via policy API failed (%s), attempting delete", exc.status
+        )
+        core_api.delete_namespaced_pod(
+            name=pod.metadata.name,
+            namespace=pod.metadata.namespace,
+            body=V1DeleteOptions(grace_period_seconds=0),
+        )
 
 
 if __name__ == "__main__":
