@@ -11,7 +11,7 @@ except Exception:  # pragma: no cover - keeps scaffolding import-safe without de
     V1Node = Any  # type: ignore
     V1Pod = Any  # type: ignore
 
-from scheduler.planner.allocation import allocate_nodes
+from scheduler.planner.allocation import allocate_nodes, select_nodes, finalize_selection
 from scheduler.planner.models import (
     GroupState,
     NodeInfo,
@@ -120,16 +120,17 @@ def _schedule_gang(
     target_infos = group_infos[:needed]
 
     group_priority = max(member.priority for member in group_candidates)
-    candidate_nodes = allocate_nodes(
+    selection = select_nodes(
         node_infos,
         request_count=needed,
         request_priority=group_priority,
         preemptions=preemptions,
     )
-    if len(candidate_nodes) < needed:
+    if not selection.has_capacity(needed):
         return []
 
-    return [(info.pod, node.node) for info, node in zip(target_infos, candidate_nodes)]
+    finalize_selection(selection, preemptions)
+    return [(info.pod, node.node) for info, node in zip(target_infos, selection.nodes)]
 
 
 def _schedule_single(

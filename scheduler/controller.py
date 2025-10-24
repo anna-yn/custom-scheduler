@@ -222,13 +222,24 @@ class SlurmScheduler:
                 )
                 return
             logging.debug(
-                "Eviction via policy API failed (%s), attempting delete", exc.status
+                "Eviction via policy API failed (%s), attempting delete",
+                exc.status,
             )
-            self.core_api.delete_namespaced_pod(
-                name=pod.metadata.name,
-                namespace=pod.metadata.namespace,
-                body=V1DeleteOptions(grace_period_seconds=0),
-            )
+            try:
+                self.core_api.delete_namespaced_pod(
+                    name=pod.metadata.name,
+                    namespace=pod.metadata.namespace,
+                    body=V1DeleteOptions(grace_period_seconds=0),
+                )
+            except ApiException as delete_exc:
+                logging.warning(
+                    "Failed to delete %s/%s after eviction failure: %s",
+                    pod.metadata.namespace,
+                    pod.metadata.name,
+                    delete_exc,
+                )
+
+    
 
     def _should_retry(
         self,

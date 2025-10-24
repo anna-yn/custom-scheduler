@@ -261,6 +261,26 @@ def test_gang_preempts_multiple_lower_priority_pods():
     assert binding_nodes == {"node-a", "node-b"}
 
 
+def test_preempts_lowest_priority_victim_across_nodes():
+    nodes = [_node("node-a"), _node("node-b"), _node("node-c")]
+    assigned = [
+        _priority_pod("running-5", 5, node_name="node-a"),
+        _priority_pod("running-10", 10, node_name="node-b"),
+        _priority_pod("running-15", 15, node_name="node-c"),
+    ]
+    pending = [
+        _priority_pod("incoming-100", 100)
+    ]
+
+    plan = plan_assignments(
+        {"pending_pods": pending, "nodes": nodes, "assigned_pods": assigned}
+    )
+
+    # The lowest priority victim is running-5 on node-a
+    assert [pod.metadata.name for pod in plan.preemptions] == ["running-5"]
+    assert plan.bindings and plan.bindings[0][0].metadata.name == "incoming-100"
+
+
 def test_pending_gang_member_inherits_group_priority_from_running_peers():
     nodes = [_node("node-a"), _node("node-b"), _node("node-c")]
     assigned = [
@@ -279,3 +299,25 @@ def test_pending_gang_member_inherits_group_priority_from_running_peers():
     assert {pod.metadata.name for pod in plan.preemptions} == {"running-low-b"}
     assert plan.bindings and plan.bindings[0][0].metadata.name == "gang-high-b"
     assert plan.bindings[0][1].metadata.name == "node-b"
+
+
+def test_lower_priority_gang_does_not_preempt_higher_priority_gang():
+    nodes = [_node("node-a"), _node("node-b"), _node("node-c")]
+    # Running gang with higher priority across two nodes
+    assigned = [
+        _gang_pod("gang-preemptor-a", "preempt-gang", priority=100, node_name="node-a"),
+        _gang_pod("gang-preemptor-b", "preempt-gang", priority=5, node_name="node-b"),
+    ]
+    # Incoming lower-priority gang of size 2
+    pending = [
+        _gang_pod("gang-success-a", "success-gang", priority=50),
+        _gang_pod("gang-success-b", "success-gang", priority=50),
+    ]
+
+    plan = plan_assignments(
+        {"pending_pods": pending, "nodes": nodes, "assigned_pods": assigned}
+    )
+
+    # Should not preempt running gang and should not partially evict
+    assert plan.preemptions == []
+    assert plan.bindings == []

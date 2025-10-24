@@ -51,34 +51,21 @@ The script creates a local virtualenv, installs the Kubernetes Python client, ap
 
    Expect to see a log line similar to: `slurm-sched started`.
 
-2. Priority scheduling sanity check:
+2. Run the interactive end-to-end checks (covers priority, gang, preemption):
 
    ```bash
-   kubectl apply -f samples/test-priority-basic.yaml
-   kubectl get pods -o wide
+   ./samples/run_tests.sh
    ```
 
-   Expect 3 pods to be bound on a 3-node cluster; the lowest-priority remains Pending.
+   The script runs four scenarios and prints expected outcomes:
+   - Priority Scheduling: top three priorities Running; lowest priority Pending.
+   - Gang Success: both gang pods Running together.
+   - Gang Failure: all four gang pods Pending (insufficient simultaneous capacity).
+   - Preemption: high-priority preemptor Running, one low-priority victim Pending.
 
-3. Preemption behaviour:
+   Note: the script deletes all pods in the current namespace at each step.
 
-   ```bash
-   kubectl apply -f samples/test-preemption.yaml
-   kubectl apply -f samples/test-preemption-attacker.yaml
-   ```
-
-   Expect lower-priority victims (scheduled by `slurm-sched`) to be evicted and the higher-priority attacker to bind.
-
-4. Gang scheduling:
-
-   ```bash
-   kubectl apply -f samples/test-gang-success.yaml
-   kubectl apply -f samples/test-gang-failure.yaml
-   ```
-
-   Expect the success gang to schedule together, and the failure gang to remain Pending.
-
-5. Events and/or logs:
+3. Events and/or logs:
    - If Events are supported in your cluster/client, look for reasons: `Scheduled`, `Preempted`, `GangScheduled`, `GangPending`.
    - Otherwise, rely on the logs printed by the scheduler process.
 
@@ -133,7 +120,7 @@ pytest -q
 Optional end-to-end helpers:
 
 ```bash
-samples/run_tests.sh
+./samples/run_tests.sh
 ```
 
 ## Verification
@@ -173,3 +160,5 @@ Future iterations can layer in leader election, richer preemption heuristics (e.
 - **Kubernetes Events**: The scheduler is intended to emit Events (e.g., `Scheduled`, `Preempted`, `GangScheduled`, `GangPending`). In practice, reliably supporting both `core/v1` and `events.k8s.io/v1` across different client/cluster versions proved tricky, I wasted some time here but did not make this fully robust in time. As a result, you would not see Events show up via `kubectl get events`.
   - Workaround: rely on the scheduler logs as the source of truth for scheduling and preemption activity.
   - If you want to experiment, ensure the scheduler's service account can create Events and that your cluster/client versions align on either `core/v1` or `events.k8s.io/v1`.
+- I realized in the last hour that I should've indexed more on unit tests. I was banking on the thought that my original basic logic was simple/sound enough that I didn't need to spend more time with unit tests and can continue with refactoring/adding features with the minimum set of tests. This ended up biting me and now I'm risking shipping an at least bug-free scheduler
+- One feature that I intented to add but then didn't quite figure out is that the evicted nodes should go into pending, not deleted. The way I tried to achieve it is that we reschedule the pod when it gets evicted, and therefore it'll stay in pending by our scheduler logic. But I ran into some issues with the spec (specifically the termination grace period) somehow getting reset to default every time a pod gets evicted. This now works in the ./samples/run_tests.sh set of tests, but I don't have time to test it more thoroughly

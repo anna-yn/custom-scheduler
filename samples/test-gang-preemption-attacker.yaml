@@ -24,7 +24,7 @@ metadata:
   annotations:
     sched.example.com/pod-group: preempt-gang
     sched.example.com/pod-group-size: "2"
-    sched.example.com/priority: "5"
+    sched.example.com/priority: "100"
 spec:
   schedulerName: slurm-sched
   restartPolicy: Never
