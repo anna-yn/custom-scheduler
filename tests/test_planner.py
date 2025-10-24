@@ -27,6 +27,31 @@ def _pod(
     return SimpleNamespace(metadata=metadata, spec=spec)
 
 
+def _priority_pod(
+    name: str,
+    priority: int | str,
+    *,
+    offset: int = 0,
+    node_name: str | None = None,
+):
+    annotations = {"sched.example.com/priority": str(priority)}
+    return _pod(name, offset=offset, annotations=annotations, node_name=node_name)
+
+
+def _gang_pod(
+    name: str,
+    group: str,
+    *,
+    priority: int | str | None = None,
+    offset: int = 0,
+    node_name: str | None = None,
+):
+    annotations = {"sched.example.com/pod-group": group}
+    if priority is not None:
+        annotations["sched.example.com/priority"] = str(priority)
+    return _pod(name, offset=offset, annotations=annotations, node_name=node_name)
+
+
 def _node(name: str, ready: bool = True, unschedulable: bool = False):
     condition = SimpleNamespace(type="Ready", status="True" if ready else "False")
     status = SimpleNamespace(conditions=[condition])
@@ -48,7 +73,7 @@ def test_assigns_first_ready_node():
 def test_respects_one_pod_per_node():
     pods = [_pod("pod-a"), _pod("pod-b", offset=1)]
     nodes = [_node("node-a"), _node("node-b")]
-    assigned = [_pod("occupied", annotations={"sched.example.com/priority": "5"}, node_name="node-a")]
+    assigned = [_priority_pod("occupied", 5, node_name="node-a")]
 
     plan = plan_assignments(
         {"pending_pods": pods, "nodes": nodes, "assigned_pods": assigned}
@@ -75,8 +100,8 @@ def test_skips_unschedulable_or_not_ready_nodes():
 
 def test_prioritizes_higher_priority_annotation():
     pods = [
-        _pod("low", annotations={"sched.example.com/priority": "10"}),
-        _pod("high", offset=1, annotations={"sched.example.com/priority": "100"}),
+        _priority_pod("low", 10),
+        _priority_pod("high", 100, offset=1),
     ]
     nodes = [_node("node-a")]
 
@@ -88,9 +113,9 @@ def test_prioritizes_higher_priority_annotation():
 
 def test_priority_defaults_to_zero_on_missing_or_invalid():
     pods = [
-        _pod("invalid", annotations={"sched.example.com/priority": "not-a-number"}),
+        _priority_pod("invalid", "not-a-number"),
         _pod("missing"),
-        _pod("explicit", annotations={"sched.example.com/priority": "5"}),
+        _priority_pod("explicit", 5),
     ]
     nodes = [_node("node-a"), _node("node-b"), _node("node-c")]
 
@@ -104,8 +129,8 @@ def test_priority_defaults_to_zero_on_missing_or_invalid():
 
 def test_gang_pods_skip_when_insufficient_nodes():
     pods = [
-        _pod("gang-hold-a", annotations={"sched.example.com/pod-group": "hold"}),
-        _pod("gang-hold-b", offset=1, annotations={"sched.example.com/pod-group": "hold"}),
+        _gang_pod("gang-hold-a", "hold"),
+        _gang_pod("gang-hold-b", "hold", offset=1),
     ]
     nodes = [_node("node-a")]
 
@@ -117,8 +142,8 @@ def test_gang_pods_skip_when_insufficient_nodes():
 
 def test_gang_pods_schedule_together():
     pods = [
-        _pod("gang-run-a", annotations={"sched.example.com/pod-group": "run"}),
-        _pod("gang-run-b", offset=1, annotations={"sched.example.com/pod-group": "run"}),
+        _gang_pod("gang-run-a", "run"),
+        _gang_pod("gang-run-b", "run", offset=1),
     ]
     nodes = [_node("node-a"), _node("node-b")]
 
@@ -131,22 +156,9 @@ def test_gang_pods_schedule_together():
 
 def test_high_priority_gang_preempts_lower_priority_singles():
     pods = [
-        _pod(
-            "gang-top-a",
-            annotations={
-                "sched.example.com/pod-group": "top",
-                "sched.example.com/priority": "90",
-            },
-        ),
-        _pod(
-            "gang-top-b",
-            offset=1,
-            annotations={
-                "sched.example.com/pod-group": "top",
-                "sched.example.com/priority": "80",
-            },
-        ),
-        _pod("solo-mid", offset=2, annotations={"sched.example.com/priority": "50"}),
+        _gang_pod("gang-top-a", "top", priority=90),
+        _gang_pod("gang-top-b", "top", priority=80, offset=1),
+        _priority_pod("solo-mid", 50, offset=2),
         _pod("solo-low", offset=3),
     ]
     nodes = [_node("node-a"), _node("node-b"), _node("node-c"), _node("node-d")]
@@ -162,17 +174,10 @@ def test_high_priority_gang_preempts_lower_priority_singles():
 def test_preempts_lower_priority_pod_when_no_capacity():
     nodes = [_node("node-a")]
     assigned = [
-        _pod(
-            "running-low",
-            annotations={"sched.example.com/priority": "10"},
-            node_name="node-a",
-        )
+        _priority_pod("running-low", 10, node_name="node-a")
     ]
     pending = [
-        _pod(
-            "incoming-high",
-            annotations={"sched.example.com/priority": "100"},
-        )
+        _priority_pod("incoming-high", 100)
     ]
 
     plan = plan_assignments(
@@ -188,17 +193,10 @@ def test_preempts_lower_priority_pod_when_no_capacity():
 def test_does_not_preempt_equal_priority():
     nodes = [_node("node-a")]
     assigned = [
-        _pod(
-            "running-100",
-            annotations={"sched.example.com/priority": "100"},
-            node_name="node-a",
-        )
+        _priority_pod("running-100", 100, node_name="node-a")
     ]
     pending = [
-        _pod(
-            "incoming-100",
-            annotations={"sched.example.com/priority": "100"},
-        )
+        _priority_pod("incoming-100", 100)
     ]
 
     plan = plan_assignments(
@@ -212,32 +210,12 @@ def test_does_not_preempt_equal_priority():
 def test_gang_preempts_multiple_lower_priority_pods():
     nodes = [_node("node-a"), _node("node-b"), _node("node-c")]
     assigned = [
-        _pod(
-            "running-a",
-            annotations={"sched.example.com/priority": "10"},
-            node_name="node-a",
-        ),
-        _pod(
-            "running-b",
-            annotations={"sched.example.com/priority": "20"},
-            node_name="node-b",
-        ),
+        _priority_pod("running-a", 10, node_name="node-a"),
+        _priority_pod("running-b", 20, node_name="node-b"),
     ]
     pending = [
-        _pod(
-            "gang-high-a",
-            annotations={
-                "sched.example.com/pod-group": "gang-high",
-                "sched.example.com/priority": "80",
-            },
-        ),
-        _pod(
-            "gang-high-b",
-            annotations={
-                "sched.example.com/pod-group": "gang-high",
-                "sched.example.com/priority": "70",
-            },
-        ),
+        _gang_pod("gang-high-a", "gang-high", priority=80),
+        _gang_pod("gang-high-b", "gang-high", priority=70),
     ]
 
     plan = plan_assignments(
@@ -252,33 +230,12 @@ def test_gang_preempts_multiple_lower_priority_pods():
 def test_pending_gang_member_inherits_group_priority_from_running_peers():
     nodes = [_node("node-a"), _node("node-b"), _node("node-c")]
     assigned = [
-        _pod(
-            "gang-high-a",
-            annotations={
-                "sched.example.com/pod-group": "gang-high",
-                "sched.example.com/priority": "100",
-            },
-            node_name="node-a",
-        ),
-        _pod(
-            "running-low-b",
-            annotations={"sched.example.com/priority": "10"},
-            node_name="node-b",
-        ),
-        _pod(
-            "running-low-c",
-            annotations={"sched.example.com/priority": "10"},
-            node_name="node-c",
-        ),
+        _gang_pod("gang-high-a", "gang-high", priority=100, node_name="node-a"),
+        _priority_pod("running-low-b", 10, node_name="node-b"),
+        _priority_pod("running-low-c", 10, node_name="node-c"),
     ]
     pending = [
-        _pod(
-            "gang-high-b",
-            annotations={
-                "sched.example.com/pod-group": "gang-high",
-                "sched.example.com/priority": "5",
-            },
-        )
+        _gang_pod("gang-high-b", "gang-high", priority=5)
     ]
 
     plan = plan_assignments(

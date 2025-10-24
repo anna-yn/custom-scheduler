@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:  # Kubernetes types are optional during tests.
@@ -53,6 +52,27 @@ class NodeInfo:
     name: str
     occupant: Optional[PodInfo]
     reserved: bool = False
+
+
+@dataclass(frozen=True)
+class NodeSelection:
+    """Result of evaluating nodes for a scheduling request."""
+
+    nodes: Tuple[NodeInfo, ...]
+    victims: Tuple[Tuple[NodeInfo, PodInfo], ...]
+
+    def has_capacity(self, request_count: int) -> bool:
+        return len(self.nodes) >= request_count
+
+
+@dataclass
+class GroupState:
+    """Aggregated view of pods sharing a gang group."""
+
+    name: str
+    pending: List[PodInfo] = field(default_factory=list)
+    running: List[PodInfo] = field(default_factory=list)
+    scheduled: bool = False
 
 
 @dataclass
@@ -115,49 +135,23 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> PlanResult:
     ]
     node_infos.sort(key=lambda info: info.name)
 
-    pending_by_group = _group_pending_infos(pending_infos)
-    assigned_by_group: Dict[str, List[PodInfo]] = defaultdict(list)
-    for info in assigned_infos:
-        if info.group:
-            assigned_by_group[info.group].append(info)
-    processed_groups: set[str] = set()
+    group_states = _build_group_states(pending_infos, assigned_infos)
     assignments: List[Assignment] = []
     preemptions: Dict[str, PodInfo] = {}
 
     for info in sorted(pending_infos, key=_podinfo_sort_key):
         if info.group:
-            if info.group in processed_groups:
+            state = group_states.get(info.group)
+            if state is None or state.scheduled:
                 continue
-            group_infos = sorted(
-                pending_by_group.get(info.group, []), key=_podinfo_sort_key
-            )
-            needed = len(group_infos)
-            if needed == 0:
-                processed_groups.add(info.group)
-                continue
-            group_priority_candidates = list(group_infos)
-            if info.group and info.group in assigned_by_group:
-                group_priority_candidates.extend(assigned_by_group[info.group])
-            if not group_priority_candidates:
-                processed_groups.add(info.group)
-                continue
-            group_priority = max(member.priority for member in group_priority_candidates)
-            candidate_nodes = _allocate_nodes(
-                node_infos, request_count=needed, request_priority=group_priority, preemptions=preemptions
-            )
-            if len(candidate_nodes) < needed:
-                processed_groups.add(info.group)
-                continue
-            for group_info, node in zip(group_infos, candidate_nodes):
-                assignments.append((group_info.pod, node.node))
-            processed_groups.add(info.group)
+            group_assignments = _schedule_gang(state, node_infos, preemptions)
+            assignments.extend(group_assignments)
+            state.scheduled = True
         else:
-            nodes_for_pod = _allocate_nodes(
-                node_infos, request_count=1, request_priority=info.priority, preemptions=preemptions
-            )
-            if len(nodes_for_pod) != 1:
+            assignment = _schedule_single(info, node_infos, preemptions)
+            if assignment is None:
                 break
-            assignments.append((info.pod, nodes_for_pod[0].node))
+            assignments.append(assignment)
 
     preemption_list = [pod_info.pod for pod_info in preemptions.values()]
     return PlanResult(bindings=assignments, preemptions=preemption_list)
@@ -193,8 +187,24 @@ def _allocate_nodes(
     preemptions: Dict[str, PodInfo],
 ) -> List[NodeInfo]:
     """Return node slots that can host the request, scheduling preemptions as needed."""
+    selection = _select_nodes(nodes, request_count, request_priority, preemptions)
+    if not selection.has_capacity(request_count):
+        return []
+
+    _finalize_selection(selection, preemptions)
+
+    return list(selection.nodes)
+
+
+def _select_nodes(
+    nodes: Sequence[NodeInfo],
+    request_count: int,
+    request_priority: int,
+    preemptions: Dict[str, PodInfo],
+) -> NodeSelection:
+    """Identify candidate nodes and potential victims for a scheduling request."""
     selected: List[NodeInfo] = []
-    new_preemptions: List[Tuple[NodeInfo, PodInfo]] = []
+    victims: List[Tuple[NodeInfo, PodInfo]] = []
 
     for node_info in nodes:
         if node_info.reserved:
@@ -204,31 +214,92 @@ def _allocate_nodes(
             selected.append(node_info)
         elif occupant.priority < request_priority:
             selected.append(node_info)
-            new_preemptions.append((node_info, occupant))
+            victims.append((node_info, occupant))
         if len(selected) >= request_count:
             break
 
-    if len(selected) < request_count:
-        return []
+    return NodeSelection(nodes=tuple(selected), victims=tuple(victims))
 
-    for node_info, victim in new_preemptions:
+
+def _finalize_selection(
+    selection: NodeSelection, preemptions: Dict[str, PodInfo]
+) -> None:
+    """Apply a node selection by recording preemptions and reserving nodes."""
+    for node_info, victim in selection.victims:
         victim_key = _pod_key(victim)
         if victim_key not in preemptions:
             preemptions[victim_key] = victim
         node_info.occupant = None
 
-    for node_info in selected:
+    for node_info in selection.nodes:
         node_info.reserved = True
 
-    return selected
 
+def _build_group_states(
+    pending_infos: Sequence[PodInfo], assigned_infos: Sequence[PodInfo]
+) -> Dict[str, GroupState]:
+    states: Dict[str, GroupState] = {}
 
-def _group_pending_infos(pending_infos: Sequence[PodInfo]) -> Dict[str, List[PodInfo]]:
-    groups: Dict[str, List[PodInfo]] = defaultdict(list)
     for info in pending_infos:
         if info.group:
-            groups[info.group].append(info)
-    return groups
+            state = states.setdefault(info.group, GroupState(name=info.group))
+            state.pending.append(info)
+
+    for info in assigned_infos:
+        if info.group:
+            state = states.setdefault(info.group, GroupState(name=info.group))
+            state.running.append(info)
+
+    return states
+
+
+def _schedule_gang(
+    state: GroupState,
+    node_infos: Sequence[NodeInfo],
+    preemptions: Dict[str, PodInfo],
+) -> List[Assignment]:
+    """Attempt to schedule all pending members of a gang."""
+    if not state.pending:
+        return []
+
+    group_infos = sorted(state.pending, key=_podinfo_sort_key)
+    needed = len(group_infos)
+    if needed == 0:
+        return []
+
+    group_candidates: List[PodInfo] = list(state.pending)
+    group_candidates.extend(state.running)
+    if not group_candidates:
+        return []
+
+    group_priority = max(member.priority for member in group_candidates)
+    candidate_nodes = _allocate_nodes(
+        node_infos,
+        request_count=needed,
+        request_priority=group_priority,
+        preemptions=preemptions,
+    )
+    if len(candidate_nodes) < needed:
+        return []
+
+    return [(info.pod, node.node) for info, node in zip(group_infos, candidate_nodes)]
+
+
+def _schedule_single(
+    info: PodInfo,
+    node_infos: Sequence[NodeInfo],
+    preemptions: Dict[str, PodInfo],
+) -> Optional[Assignment]:
+    """Schedule a non-gang pod if capacity is available."""
+    nodes_for_pod = _allocate_nodes(
+        node_infos,
+        request_count=1,
+        request_priority=info.priority,
+        preemptions=preemptions,
+    )
+    if len(nodes_for_pod) != 1:
+        return None
+    return (info.pod, nodes_for_pod[0].node)
 
 
 def _pod_group(pod: V1Pod) -> Optional[str]:
