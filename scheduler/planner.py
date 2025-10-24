@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:  # Kubernetes types are optional during tests.
@@ -15,14 +16,42 @@ except Exception:  # pragma: no cover - keeps scaffolding import-safe without de
 Assignment = Tuple[V1Pod, V1Node]
 
 
+@dataclass(frozen=True)
+class PodInfo:
+    """Normalized view of a pod for planning decisions."""
+
+    pod: V1Pod
+    name: str
+    namespace: str
+    priority: int
+    creation_sort_key: float
+    group: Optional[str]
+
+    @classmethod
+    def from_pod(cls, pod: V1Pod) -> PodInfo:
+        metadata = getattr(pod, "metadata", None)
+        name = getattr(metadata, "name", "") or ""
+        namespace = getattr(metadata, "namespace", "") or ""
+        creation_value = _creation_sort_value(pod)
+        priority = _pod_priority(pod)
+        group = _pod_group(pod)
+        return cls(
+            pod=pod,
+            name=name,
+            namespace=namespace,
+            priority=priority,
+            creation_sort_key=creation_value,
+            group=group,
+        )
+
+
 def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
     """Return pod-to-node assignments for pending work.
 
-    The planner is intentionally minimal: it mimics the default scheduler by
-    picking the highest-priority pending pods first and binding them to the
-    first schedulable nodes that currently run no slurm-sched pods. Pods
-    sharing a `sched.example.com/pod-group` annotation are only scheduled when
-    enough nodes are free for the entire gang.
+    The planner mimics the default scheduler with extra behaviour:
+    higher-priority pods win first, one slurm-sched pod per node, and pods
+    sharing a `sched.example.com/pod-group` only schedule when every member can
+    claim a node simultaneously.
 
     Args:
         cluster_state: Mapping with keys:
@@ -42,6 +71,7 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
     if not pending_pods or not nodes:
         return []
 
+    pending_infos = [PodInfo.from_pod(pod) for pod in pending_pods]
     available_nodes = sorted(
         [
             node
@@ -51,51 +81,62 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
         key=_node_sort_key,
     )
 
-    pending_by_group = _group_pending_pods(pending_pods)
+    pending_by_group = _group_pending_infos(pending_infos)
     processed_groups: set[str] = set()
     assignments: List[Assignment] = []
-    for pod in sorted(pending_pods, key=_pod_sort_key):
-        group = _pod_group(pod)
-        if group:
-            if group in processed_groups:
+
+    for info in sorted(pending_infos, key=_podinfo_sort_key):
+        if info.group:
+            if info.group in processed_groups:
                 continue
-            group_pods = sorted(pending_by_group.get(group, []), key=_pod_sort_key)
-            needed = len(group_pods)
+            group_infos = sorted(
+                pending_by_group.get(info.group, []), key=_podinfo_sort_key
+            )
+            needed = len(group_infos)
             if needed == 0:
+                processed_groups.add(info.group)
                 continue
             candidate_nodes = _collect_available_nodes(
                 available_nodes, occupied_nodes, needed
             )
             if len(candidate_nodes) < needed:
-                processed_groups.add(group)
+                processed_groups.add(info.group)
                 continue
-            for group_pod, node in zip(group_pods, candidate_nodes):
-                assignments.append((group_pod, node))
+            for group_info, node in zip(group_infos, candidate_nodes):
+                assignments.append((group_info.pod, node))
                 occupied_nodes.add(node.metadata.name)
-            processed_groups.add(group)
+            processed_groups.add(info.group)
         else:
             next_node = _next_available_node(available_nodes, occupied_nodes)
             if not next_node:
                 break
-            assignments.append((pod, next_node))
+            assignments.append((info.pod, next_node))
             occupied_nodes.add(next_node.metadata.name)
 
     return assignments
 
 
-def _pod_sort_key(pod: V1Pod) -> Tuple:
+def _podinfo_sort_key(info: PodInfo) -> Tuple:
     """Sort pods by priority (desc), creation timestamp, then name."""
+    return (-info.priority, info.creation_sort_key, info.name)
+
+
+def _creation_sort_value(pod: V1Pod) -> float:
     metadata = getattr(pod, "metadata", None)
     creation = getattr(metadata, "creation_timestamp", None)
     if creation is None:
-        creation_value = 0.0
-    elif hasattr(creation, "timestamp"):
-        creation_value = creation.timestamp()
-    else:
-        creation_value = creation
-    name = getattr(metadata, "name", "")
-    priority = _pod_priority(pod)
-    return (-priority, creation_value, name)
+        return 0.0
+    if hasattr(creation, "timestamp"):
+        try:
+            return float(creation.timestamp())
+        except (TypeError, ValueError):
+            return 0.0
+    if isinstance(creation, (int, float)):
+        return float(creation)
+    try:
+        return float(creation)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _next_available_node(
@@ -128,12 +169,11 @@ def _collect_available_nodes(
     return selected
 
 
-def _group_pending_pods(pending_pods: Sequence[V1Pod]) -> Dict[str, List[V1Pod]]:
-    groups: Dict[str, List[V1Pod]] = defaultdict(list)
-    for pod in pending_pods:
-        group = _pod_group(pod)
-        if group:
-            groups[group].append(pod)
+def _group_pending_infos(pending_infos: Sequence[PodInfo]) -> Dict[str, List[PodInfo]]:
+    groups: Dict[str, List[PodInfo]] = defaultdict(list)
+    for info in pending_infos:
+        if info.group:
+            groups[info.group].append(info)
     return groups
 
 
