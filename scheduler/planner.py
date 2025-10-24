@@ -19,7 +19,10 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
     """Return pod-to-node assignments for pending work.
 
     The planner is intentionally minimal: it mimics the default scheduler by
-    picking the first schedulable node that currently runs no slurm-sched pods.
+    picking the highest-priority pending pods first and binding them to the
+    first schedulable nodes that currently run no slurm-sched pods. Pods
+    sharing a `sched.example.com/pod-group` annotation are only scheduled when
+    enough nodes are free for the entire gang.
 
     Args:
         cluster_state: Mapping with keys:
@@ -39,11 +42,14 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
     if not pending_pods or not nodes:
         return []
 
-    available_nodes = [
-        node
-        for node in nodes
-        if _node_is_schedulable(node) and node.metadata.name not in occupied_nodes
-    ]
+    available_nodes = sorted(
+        [
+            node
+            for node in nodes
+            if _node_is_schedulable(node) and node.metadata.name not in occupied_nodes
+        ],
+        key=_node_sort_key,
+    )
 
     pending_by_group = _group_pending_pods(pending_pods)
     processed_groups: set[str] = set()
@@ -53,7 +59,7 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
         if group:
             if group in processed_groups:
                 continue
-            group_pods = pending_by_group.get(group, [])
+            group_pods = sorted(pending_by_group.get(group, []), key=_pod_sort_key)
             needed = len(group_pods)
             if needed == 0:
                 continue
@@ -63,9 +69,7 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
             if len(candidate_nodes) < needed:
                 processed_groups.add(group)
                 continue
-            for group_pod, node in zip(
-                sorted(group_pods, key=_pod_sort_key), candidate_nodes
-            ):
+            for group_pod, node in zip(group_pods, candidate_nodes):
                 assignments.append((group_pod, node))
                 occupied_nodes.add(node.metadata.name)
             processed_groups.add(group)
@@ -80,7 +84,7 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
 
 
 def _pod_sort_key(pod: V1Pod) -> Tuple:
-    """Sort pods by creation timestamp then name."""
+    """Sort pods by priority (desc), creation timestamp, then name."""
     metadata = getattr(pod, "metadata", None)
     creation = getattr(metadata, "creation_timestamp", None)
     if creation is None:
@@ -90,7 +94,8 @@ def _pod_sort_key(pod: V1Pod) -> Tuple:
     else:
         creation_value = creation
     name = getattr(metadata, "name", "")
-    return (creation_value, name)
+    priority = _pod_priority(pod)
+    return (-priority, creation_value, name)
 
 
 def _next_available_node(
@@ -141,6 +146,25 @@ def _pod_group(pod: V1Pod) -> Optional[str]:
     if group_name:
         return str(group_name)
     return None
+
+
+def _pod_priority(pod: V1Pod) -> int:
+    metadata = getattr(pod, "metadata", None)
+    if metadata is None:
+        return 0
+    annotations = getattr(metadata, "annotations", {}) or {}
+    raw = annotations.get("sched.example.com/priority")
+    if raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _node_sort_key(node: V1Node) -> Tuple[str]:
+    name = getattr(getattr(node, "metadata", None), "name", "") or ""
+    return (name,)
 
 
 def _node_is_schedulable(node: V1Node) -> bool:

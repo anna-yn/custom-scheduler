@@ -21,7 +21,7 @@ The script creates a local virtualenv, installs the Kubernetes Python client, ap
 `samples/pods.yaml` contains simple BusyBox pods that demonstrate:
 
 - explicit `spec.schedulerName: slurm-sched`
-- priority annotations at `sched.example.com/priority`
+- priority annotations at `sched.example.com/priority` (higher wins, missing/invalid treated as 0)
 - a two-pod gang via `sched.example.com/pod-group`
 
 Apply them with `kubectl apply -f samples/pods.yaml` and watch the scheduler logs as pods bind to nodes.
@@ -39,7 +39,7 @@ pytest
 ## Design notes
 
 - `scheduler/main.py` handles client setup, watches pods with `spec.schedulerName: slurm-sched`, and binds decisions returned from the planner.
-- `scheduler/planner.py` is pure logic: it picks the first ready node not yet occupied by another slurm-sched pod, and only assigns pods from the same `sched.example.com/pod-group` when enough nodes are free for the entire gang.
+- `scheduler/planner.py` is pure logic: it ranks pods by `sched.example.com/priority` (descending, defaults to 0), breaks ties with creation time, and enforces one-pod-per-node. Pods sharing a `sched.example.com/pod-group` only bind when enough nodes are free for the entire gang.
 - `rbac.yaml` ships a service account plus namespaced RBAC for pod operations and a cluster role for node listings. Adjust namespaces as needed for your cluster.
 
-Future iterations can extend the planner for priority, gang placement, and preemption while keeping the same entry points. The entire repository is kept well under the 5,000 line limit to stay take-home friendly.
+Future iterations can layer in slurm-aware preemption and richer gang semantics while keeping the same entry points. The entire repository is kept well under the 5,000 line limit to stay take-home friendly.
