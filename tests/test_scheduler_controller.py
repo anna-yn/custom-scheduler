@@ -5,7 +5,7 @@ from typing import List
 
 import pytest
 
-import scheduler.main as scheduler_main
+from scheduler.controller import SlurmScheduler
 from scheduler.planner import PlanResult
 
 
@@ -13,7 +13,7 @@ def _pod(
     name: str,
     *,
     namespace: str = "default",
-    scheduler_name: str = scheduler_main.SCHEDULER_NAME,
+    scheduler_name: str = "slurm-sched",
     node_name: str | None = None,
 ) -> SimpleNamespace:
     metadata = SimpleNamespace(name=name, namespace=namespace)
@@ -28,58 +28,46 @@ def _node(name: str) -> SimpleNamespace:
     return SimpleNamespace(metadata=metadata, spec=spec, status=status)
 
 
-@pytest.fixture(autouse=True)
-def clear_watchlist() -> None:
-    scheduler_main.EVICTION_WATCHLIST.clear()
-
-
 def test_reconcile_tracks_evicted_victims(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = SlurmScheduler(SimpleNamespace())
     pending = _pod("incoming")
     victim = _pod("victim", node_name="node-a")
     nodes = [_node("node-a")]
 
-    monkeypatch.setattr(scheduler_main, "_list_scheduler_pods", lambda api: [pending, victim])
-    monkeypatch.setattr(scheduler_main, "_list_nodes", lambda api: nodes)
-    monkeypatch.setattr(scheduler_main, "_should_retry", lambda plan, pending, attempt: False)
-    monkeypatch.setattr(scheduler_main, "_evict", lambda api, pod: None)
-    monkeypatch.setattr(scheduler_main, "_bind", lambda api, pod, node: None)
+    monkeypatch.setattr(SlurmScheduler, "_list_scheduler_pods", lambda self: [pending, victim])
+    monkeypatch.setattr(SlurmScheduler, "_list_nodes", lambda self: nodes)
+    monkeypatch.setattr(SlurmScheduler, "_should_retry", lambda self, plan, pending, attempt: False)
+    monkeypatch.setattr(SlurmScheduler, "_evict", lambda self, pod: None)
+    monkeypatch.setattr(SlurmScheduler, "_bind", lambda self, pod, node_name: None)
 
     plan = PlanResult(bindings=[], preemptions=[victim])
-    monkeypatch.setattr(scheduler_main, "plan_assignments", lambda state: plan)
+    monkeypatch.setattr("scheduler.controller.plan_assignments", lambda state: plan)
 
-    scheduler_main._reconcile(core_api=SimpleNamespace())
+    scheduler._reconcile()
 
-    assert ("default", "victim") in scheduler_main.EVICTION_WATCHLIST
+    assert ("default", "victim") in scheduler.eviction_watchlist
 
 
 def test_process_event_retries_after_victim_deletion(monkeypatch: pytest.MonkeyPatch) -> None:
-    scheduler_main.EVICTION_WATCHLIST.add(("default", "victim"))
+    scheduler = SlurmScheduler(SimpleNamespace())
+    scheduler.eviction_watchlist.add(("default", "victim"))
     called: List[int] = []
+    monkeypatch.setattr(scheduler, "_reconcile", lambda retry_attempt=0: called.append(retry_attempt))
 
-    def fake_reconcile(api, retry_attempt: int = 0) -> None:
-        called.append(retry_attempt)
-
-    monkeypatch.setattr(scheduler_main, "_reconcile", fake_reconcile)
-
-    scheduler_main._process_event(
-        SimpleNamespace(),
+    scheduler._process_event(
         {"type": "DELETED", "object": _pod("victim")},
     )
 
-    assert ("default", "victim") not in scheduler_main.EVICTION_WATCHLIST
+    assert ("default", "victim") not in scheduler.eviction_watchlist
     assert called == [0]
 
 
 def test_process_event_handles_pending_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = SlurmScheduler(SimpleNamespace())
     called: List[int] = []
-    monkeypatch.setattr(
-        scheduler_main,
-        "_reconcile",
-        lambda api, retry_attempt=0: called.append(retry_attempt),
-    )
+    monkeypatch.setattr(scheduler, "_reconcile", lambda retry_attempt=0: called.append(retry_attempt))
 
-    scheduler_main._process_event(
-        SimpleNamespace(),
+    scheduler._process_event(
         {"type": "ADDED", "object": _pod("pending")},
     )
 
@@ -87,15 +75,11 @@ def test_process_event_handles_pending_pod(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_process_event_ignores_non_slurm_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = SlurmScheduler(SimpleNamespace())
     called: List[int] = []
-    monkeypatch.setattr(
-        scheduler_main,
-        "_reconcile",
-        lambda api, retry_attempt=0: called.append(retry_attempt),
-    )
+    monkeypatch.setattr(scheduler, "_reconcile", lambda retry_attempt=0: called.append(retry_attempt))
 
-    scheduler_main._process_event(
-        SimpleNamespace(),
+    scheduler._process_event(
         {
             "type": "ADDED",
             "object": _pod("other", scheduler_name="default-scheduler"),
