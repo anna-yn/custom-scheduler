@@ -49,7 +49,7 @@ pytest
 
 ## Design notes
 
-- `scheduler/main.py` handles client setup, watches pods with `spec.schedulerName: slurm-sched`, and binds decisions returned from the planner.
+- `scheduler/main.py` handles client setup, watches pods with `spec.schedulerName: slurm-sched`, and binds decisions returned from the planner. Each reconcile pass uses a bounded backoff (1s → 30s) to retry scheduling whenever we evict victims or leave pods pending, giving 30s grace-period terminations time to clear without hammering the API.
 - `scheduler/planner.py` is pure logic: it ranks pods by `sched.example.com/priority` (descending, defaults to 0), breaks ties with creation time, and enforces one-pod-per-node. Pods sharing a `sched.example.com/pod-group` only bind when enough nodes are free for the entire gang, and higher-priority work can preempt lower-priority slurm-sched pods. Pending gang members borrow the highest priority from any already-running peer in the same group so that a partially scheduled gang can still evict the victims that enabled it.
 - `rbac.yaml` ships a service account plus namespaced RBAC for pod operations and a cluster role for node listings. Adjust namespaces as needed for your cluster.
 - Preemption logic only ever targets pods originally bound by `slurm-sched`, never workloads owned by other schedulers. Evictions are attempted via the Kubernetes eviction API, with a delete fallback if necessary.

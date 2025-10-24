@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import List
+from typing import List, Tuple
 
 from kubernetes import client, config, watch
 from kubernetes.client import (
@@ -23,6 +23,14 @@ from scheduler.planner import plan_assignments
 SCHEDULER_NAME = "slurm-sched"
 WATCH_TIMEOUT_SECONDS = 30
 RETRY_DELAY_SECONDS = 2
+RETRY_BACKOFF_SECONDS: Tuple[float, ...] = (
+    1.0,
+    3.0,
+    6.0,
+    12.0,
+    24.0,
+    30.0,
+)  # Allows retries across common 30s pod termination grace periods
 
 
 def main() -> None:
@@ -63,7 +71,7 @@ def main() -> None:
             time.sleep(RETRY_DELAY_SECONDS)
 
 
-def _reconcile(core_api: CoreV1Api) -> None:
+def _reconcile(core_api: CoreV1Api, retry_attempt: int = 0) -> None:
     """Observe cluster state and bind pending pods."""
     pods = _list_scheduler_pods(core_api)
     pending = [pod for pod in pods if _pod_needs_scheduling(pod)]
@@ -121,10 +129,31 @@ def _reconcile(core_api: CoreV1Api) -> None:
                 exc,
             )
 
+    scheduled_names = {
+        getattr(getattr(pod, "metadata", None), "name", None)
+        for pod, _ in plan.bindings
+    }
+    unscheduled_pending = [
+        pod
+        for pod in pending
+        if getattr(getattr(pod, "metadata", None), "name", None) not in scheduled_names
+    ]
+
+    if _should_retry(plan, unscheduled_pending, retry_attempt):
+        delay = RETRY_BACKOFF_SECONDS[min(retry_attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+        logging.debug(
+            "Retrying reconcile in %.1fs (attempt %d, %d pods still pending)",
+            delay,
+            retry_attempt + 1,
+            len(unscheduled_pending),
+        )
+        time.sleep(delay)
+        _reconcile(core_api, retry_attempt + 1)
+
 
 def _configure_logging() -> None:
     logging.basicConfig(
-        level=logging.INFO,
+        level=logging.DEBUG,
         format="%(asctime)s %(levelname)s [slurm-sched] %(message)s",
     )
 
@@ -202,6 +231,16 @@ def _evict(core_api: CoreV1Api, pod: V1Pod) -> None:
             namespace=pod.metadata.namespace,
             body=V1DeleteOptions(grace_period_seconds=0),
         )
+
+
+def _should_retry(
+    plan: "PlanResult", pending: List[V1Pod], retry_attempt: int
+) -> bool:
+    if retry_attempt >= len(RETRY_BACKOFF_SECONDS):
+        return False
+    if plan.preemptions:
+        return True
+    return bool(pending)
 
 
 if __name__ == "__main__":
