@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import List, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from kubernetes import client, config, watch
 from kubernetes.client import (
@@ -31,6 +31,7 @@ RETRY_BACKOFF_SECONDS: Tuple[float, ...] = (
     24.0,
     30.0,
 )  # Allows retries across common 30s pod termination grace periods
+EVICTION_WATCHLIST: Set[Tuple[str, str]] = set()
 
 
 def main() -> None:
@@ -50,16 +51,7 @@ def main() -> None:
                 timeout_seconds=WATCH_TIMEOUT_SECONDS,
             )
             for event in stream:
-                pod: V1Pod = event["object"]  # type: ignore[assignment]
-                if not _pod_needs_scheduling(pod):
-                    continue
-                logging.debug(
-                    "Reconciling after %s event for %s/%s",
-                    event.get("type"),
-                    pod.metadata.namespace,
-                    pod.metadata.name,
-                )
-                _reconcile(core_api)
+                _process_event(core_api, event)
         except ApiException as exc:
             logging.warning("API error while watching pods: %s", exc)
             time.sleep(RETRY_DELAY_SECONDS)
@@ -97,6 +89,9 @@ def _reconcile(core_api: CoreV1Api, retry_attempt: int = 0) -> None:
 
     for victim in plan.preemptions:
         try:
+            key = _pod_identity(victim)
+            if key:
+                EVICTION_WATCHLIST.add(key)
             _evict(core_api, victim)
             logging.info(
                 "Evicting %s/%s for higher-priority workload",
@@ -151,9 +146,32 @@ def _reconcile(core_api: CoreV1Api, retry_attempt: int = 0) -> None:
         _reconcile(core_api, retry_attempt + 1)
 
 
+def _process_event(core_api: CoreV1Api, event: Dict[str, object]) -> None:
+    pod_obj = event.get("object")
+    if pod_obj is None:
+        return
+    pod = pod_obj  # type: ignore[assignment]
+    event_type = event.get("type")
+    key = _pod_identity(pod)
+    if event_type == "DELETED" and key and key in EVICTION_WATCHLIST:
+        EVICTION_WATCHLIST.discard(key)
+        logging.debug("Reconciling after victim %s/%s deletion", key[0], key[1])
+        _reconcile(core_api)
+        return
+    if not _pod_needs_scheduling(pod):
+        return
+    logging.debug(
+        "Reconciling after %s event for %s/%s",
+        event_type,
+        pod.metadata.namespace,
+        pod.metadata.name,
+    )
+    _reconcile(core_api)
+
+
 def _configure_logging() -> None:
     logging.basicConfig(
-        level=logging.DEBUG,
+        level=logging.INFO,
         format="%(asctime)s %(levelname)s [slurm-sched] %(message)s",
     )
 
@@ -190,6 +208,17 @@ def _pod_needs_scheduling(pod: V1Pod) -> bool:
     if getattr(spec, "node_name", None):
         return False
     return True
+
+
+def _pod_identity(pod: V1Pod) -> Optional[Tuple[str, str]]:
+    metadata = getattr(pod, "metadata", None)
+    if metadata is None:
+        return None
+    namespace = getattr(metadata, "namespace", None)
+    name = getattr(metadata, "name", None)
+    if not namespace or not name:
+        return None
+    return namespace, name
 
 
 def _bind(core_api: CoreV1Api, pod: V1Pod, node_name: str) -> None:
