@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,9 +10,14 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from scheduler.planner import plan_assignments
 
 
-def _pod(name: str, offset: int = 0):
+def _pod(name: str, offset: int = 0, annotations: dict | None = None):
     creation = datetime.now(tz=timezone.utc) + timedelta(seconds=offset)
-    metadata = SimpleNamespace(name=name, namespace="default", creation_timestamp=creation)
+    metadata = SimpleNamespace(
+        name=name,
+        namespace="default",
+        creation_timestamp=creation,
+        annotations=annotations or {},
+    )
     spec = SimpleNamespace(node_name=None, scheduler_name="slurm-sched")
     return SimpleNamespace(metadata=metadata, spec=spec)
 
@@ -60,3 +67,33 @@ def test_skips_unschedulable_or_not_ready_nodes():
     )
 
     assert decisions and decisions[0][1].metadata.name == "node-ready"
+
+
+def test_gang_pods_skip_when_insufficient_nodes():
+    pods = [
+        _pod("gang-hold-a", annotations={"sched.example.com/pod-group": "hold"}),
+        _pod("gang-hold-b", offset=1, annotations={"sched.example.com/pod-group": "hold"}),
+    ]
+    nodes = [_node("node-a")]
+
+    decisions = plan_assignments(
+        {"pending_pods": pods, "nodes": nodes, "occupied_nodes": []}
+    )
+
+    assert decisions == []
+
+
+def test_gang_pods_schedule_together():
+    pods = [
+        _pod("gang-run-a", annotations={"sched.example.com/pod-group": "run"}),
+        _pod("gang-run-b", offset=1, annotations={"sched.example.com/pod-group": "run"}),
+    ]
+    nodes = [_node("node-a"), _node("node-b")]
+
+    decisions = plan_assignments(
+        {"pending_pods": pods, "nodes": nodes, "occupied_nodes": []}
+    )
+
+    assert len(decisions) == 2
+    assigned_nodes = {assignment[1].metadata.name for assignment in decisions}
+    assert assigned_nodes == {"node-a", "node-b"}

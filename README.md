@@ -39,7 +39,7 @@ pytest
 ## Design notes
 
 - `scheduler/main.py` handles client setup, watches pods with `spec.schedulerName: slurm-sched`, and binds decisions returned from the planner.
-- `scheduler/planner.py` is pure logic: it picks the first ready node not yet occupied by another slurm-sched pod.
+- `scheduler/planner.py` is pure logic: it picks the first ready node not yet occupied by another slurm-sched pod, and only assigns pods from the same `sched.example.com/pod-group` when enough nodes are free for the entire gang.
 - `rbac.yaml` ships a service account plus namespaced RBAC for pod operations and a cluster role for node listings. Adjust namespaces as needed for your cluster.
 
 Future iterations can extend the planner for priority, gang placement, and preemption while keeping the same entry points. The entire repository is kept well under the 5,000 line limit to stay take-home friendly.

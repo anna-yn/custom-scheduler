@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:  # Kubernetes types are optional during tests.
@@ -44,13 +45,36 @@ def plan_assignments(cluster_state: Dict[str, Any]) -> List[Assignment]:
         if _node_is_schedulable(node) and node.metadata.name not in occupied_nodes
     ]
 
+    pending_by_group = _group_pending_pods(pending_pods)
+    processed_groups: set[str] = set()
     assignments: List[Assignment] = []
     for pod in sorted(pending_pods, key=_pod_sort_key):
-        next_node = _next_available_node(available_nodes, occupied_nodes)
-        if not next_node:
-            break
-        assignments.append((pod, next_node))
-        occupied_nodes.add(next_node.metadata.name)
+        group = _pod_group(pod)
+        if group:
+            if group in processed_groups:
+                continue
+            group_pods = pending_by_group.get(group, [])
+            needed = len(group_pods)
+            if needed == 0:
+                continue
+            candidate_nodes = _collect_available_nodes(
+                available_nodes, occupied_nodes, needed
+            )
+            if len(candidate_nodes) < needed:
+                processed_groups.add(group)
+                continue
+            for group_pod, node in zip(
+                sorted(group_pods, key=_pod_sort_key), candidate_nodes
+            ):
+                assignments.append((group_pod, node))
+                occupied_nodes.add(node.metadata.name)
+            processed_groups.add(group)
+        else:
+            next_node = _next_available_node(available_nodes, occupied_nodes)
+            if not next_node:
+                break
+            assignments.append((pod, next_node))
+            occupied_nodes.add(next_node.metadata.name)
 
     return assignments
 
@@ -78,6 +102,44 @@ def _next_available_node(
         node_name = getattr(getattr(node, "metadata", None), "name", None)
         if node_name and node_name not in occupied and _node_is_schedulable(node):
             return node
+    return None
+
+
+def _collect_available_nodes(
+    nodes: Sequence[V1Node],
+    occupied_nodes: Iterable[str],
+    count: int,
+) -> List[V1Node]:
+    """Return up to `count` schedulable nodes that are not yet occupied."""
+    occupied = set(occupied_nodes)
+    selected: List[V1Node] = []
+    for node in nodes:
+        if len(selected) >= count:
+            break
+        node_name = getattr(getattr(node, "metadata", None), "name", None)
+        if node_name and node_name not in occupied and _node_is_schedulable(node):
+            selected.append(node)
+            occupied.add(node_name)
+    return selected
+
+
+def _group_pending_pods(pending_pods: Sequence[V1Pod]) -> Dict[str, List[V1Pod]]:
+    groups: Dict[str, List[V1Pod]] = defaultdict(list)
+    for pod in pending_pods:
+        group = _pod_group(pod)
+        if group:
+            groups[group].append(pod)
+    return groups
+
+
+def _pod_group(pod: V1Pod) -> Optional[str]:
+    metadata = getattr(pod, "metadata", None)
+    if metadata is None:
+        return None
+    annotations = getattr(metadata, "annotations", {}) or {}
+    group_name = annotations.get("sched.example.com/pod-group")
+    if group_name:
+        return str(group_name)
     return None
 
 
