@@ -10,6 +10,7 @@ metadata:
 spec:
   schedulerName: slurm-sched
   restartPolicy: Never
+  terminationGracePeriodSeconds: 5
   containers:
   - name: job
     image: busybox:1.36
@@ -24,6 +25,7 @@ metadata:
 spec:
   schedulerName: slurm-sched
   restartPolicy: Never
+  terminationGracePeriodSeconds: 5
   containers:
   - name: job
     image: busybox:1.36
@@ -38,6 +40,7 @@ metadata:
 spec:
   schedulerName: slurm-sched
   restartPolicy: Never
+  terminationGracePeriodSeconds: 5
   containers:
   - name: job
     image: busybox:1.36
@@ -52,6 +55,7 @@ metadata:
 spec:
   schedulerName: slurm-sched
   restartPolicy: Never
+  terminationGracePeriodSeconds: 5
   containers:
   - name: job
     image: busybox:1.36
