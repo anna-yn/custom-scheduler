@@ -62,5 +62,12 @@ pytest
 - `scheduler/planner.py` is pure logic: it ranks pods by `sched.example.com/priority` (descending, defaults to 0), breaks ties with creation time, and enforces one-pod-per-node. Pods sharing a `sched.example.com/pod-group` only bind when enough nodes are free for the entire gang. If they declare `sched.example.com/pod-group-size`, the scheduler waits until it has observed the full gang before binding or preempting. Pending gang members borrow the highest priority from any already-running peer in the same group so that a partially scheduled gang can still evict the victims that enabled it. We intentionally rely on annotations instead of a PodGroup CRD to keep the scheduler simple to install and reason about.
 - `rbac.yaml` ships a service account plus namespaced RBAC for pod operations and a cluster role for node listings. Adjust namespaces as needed for your cluster.
 - Preemption logic only ever targets pods originally bound by `slurm-sched`, never workloads owned by other schedulers. Evictions are attempted via the Kubernetes eviction API, with a delete fallback if necessary.
+- Every successful eviction records a Kubernetes Event (`reason=PreemptedForHigherPriority`) so you can audit preemption activity via `kubectl get events`.
 
 Future iterations can layer in leader election, richer preemption heuristics (e.g., cost-based victim selection), or performance optimisations for large clusters while keeping the same entry points. The entire repository is kept well under the 5,000 line limit to stay take-home friendly.
+
+## Known limitations
+
+- **Kubernetes Events**: The scheduler is intended to emit Events (e.g., `Scheduled`, `Preempted`, `GangScheduled`, `GangPending`). In practice, reliably supporting both `core/v1` and `events.k8s.io/v1` across different client/cluster versions proved tricky and we did not make this fully robust in time. As a result, you may not see Events show up consistently via `kubectl get events`.
+  - Workaround: rely on the scheduler logs as the source of truth for scheduling and preemption activity.
+  - If you want to experiment, ensure the scheduler's service account can create Events and that your cluster/client versions align on either `core/v1` or `events.k8s.io/v1`.
