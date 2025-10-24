@@ -1,0 +1,44 @@
+# Step 1: Fill cluster with low-priority singles
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: single-victim-1
+  annotations:
+    sched.example.com/priority: "10"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: single-victim-2
+  annotations:
+    sched.example.com/priority: "10"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: single-victim-3
+  annotations:
+    sched.example.com/priority: "10"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+# After these pods bind, apply samples/test-gang-preemption-attacker.yaml to watch gang preemption.

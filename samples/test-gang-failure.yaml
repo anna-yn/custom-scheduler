@@ -1,0 +1,61 @@
+# Gang of 4 pods on 3-node cluster (should fail - all stay pending)
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gang-fail-a
+  annotations:
+    sched.example.com/pod-group: fail-gang
+    sched.example.com/priority: "50"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gang-fail-b
+  annotations:
+    sched.example.com/pod-group: fail-gang
+    sched.example.com/priority: "50"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gang-fail-c
+  annotations:
+    sched.example.com/pod-group: fail-gang
+    sched.example.com/priority: "50"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gang-fail-d
+  annotations:
+    sched.example.com/pod-group: fail-gang
+    sched.example.com/priority: "50"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]

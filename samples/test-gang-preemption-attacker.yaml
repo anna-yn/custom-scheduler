@@ -1,0 +1,31 @@
+# test-gang-preemption-gang.yaml
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gang-preemptor-a
+  annotations:
+    sched.example.com/pod-group: preempt-gang
+    sched.example.com/priority: "100"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gang-preemptor-b
+  annotations:
+    sched.example.com/pod-group: preempt-gang
+    sched.example.com/priority: "5"
+spec:
+  schedulerName: slurm-sched
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 3600"]
